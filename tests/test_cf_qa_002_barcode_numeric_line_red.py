@@ -46,6 +46,10 @@ def _codigo(*, conteudo: str, pagina: int, formato: str = "ITF"):
         page_number=pagina,
         format=formato,
         content=conteudo,
+        location=SimpleNamespace(
+            page_number=pagina,
+            bounding_box=SimpleNamespace(x=50, y=135, width=210, height=25),
+        ),
     )
 
 
@@ -58,6 +62,8 @@ def _contexto(*, codigos, pagina_da_linha: int = 1):
                 line_index=1,
                 page_number=pagina_da_linha,
                 located=True,
+                matched_content=LINHA_VIVO_CORRESPONDENTE,
+                confidence=95, left=95, top=220, width=420, height=15,
             ),
         ],
         barcodes=codigos,

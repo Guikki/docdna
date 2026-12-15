@@ -744,8 +744,10 @@ class BatchViewBuilder:
 
     def _format_confidence(
         self,
-        confidence: float,
+        confidence: float | None,
     ) -> str:
+        if confidence is None:
+            return "Sem estimativa"
         percentage = (
             confidence
             * 100

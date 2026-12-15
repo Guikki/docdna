@@ -20,7 +20,7 @@ class NumericLineConverter:
             return self._convert_bank_slip(content)
 
         if validation.line_type == NumericLineType.COLLECTION:
-            return self._convert_collection_line(content)
+            return self.collection_barcode_data(content)
 
         return None
 
@@ -42,7 +42,8 @@ class NumericLineConverter:
             + free_field
         )
 
-    def _convert_collection_line(self, content: str) -> str:
+    @staticmethod
+    def collection_barcode_data(content: str) -> str:
         blocks_without_check_digits = [
             content[0:11],
             content[12:23],

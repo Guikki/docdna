@@ -1,0 +1,25 @@
+{% extends "base.html" %}
+
+{% block content %}
+<main class="investigation-page">
+    <section class="card">
+        <h1>Evidências arquivadas</h1>
+        <p>{{ document.filename }}</p>
+        <p>SHA-256 · <code>{{ document.sha256 }}</code></p>
+        <a href="/analyses/{{ analysis_id }}/evidence-graph">Consultar grafo</a>
+        <a href="/analyses/{{ analysis_id }}/forensic-review/history">Consultar histórico</a>
+        <a href="/analyses/{{ analysis_id }}/forensic-report.pdf">Baixar relatório técnico</a>
+    </section>
+    {% for finding in findings %}
+    <article class="card">
+        <h2>{{ finding.title }}</h2>
+        <p>{{ finding.description }}</p>
+        {% if finding.reference %}
+        <a href="/analyses/{{ analysis_id }}/forensic-review?finding={{ finding.reference | urlencode }}">Examinar achado e destaques</a>
+        {% endif %}
+    </article>
+    {% else %}
+    <p>Nenhum achado registrado nesta análise.</p>
+    {% endfor %}
+</main>
+{% endblock %}

@@ -10,6 +10,8 @@ import pymupdf
 import pytest
 
 from app.domain.detectors.barcode_numeric_line_detector import BarcodeNumericLineDetector
+from app.domain.models.barcode_line_comparison import BarcodeLineComparisonStatus
+from app.domain.models.numeric_line_validation import NumericLineValidationStatus
 from app.domain.rules.numeric_line_validator import NumericLineValidator
 from app.domain.services.native_numeric_line_corrobator import NativeNumericLineCorroborator
 
@@ -17,6 +19,59 @@ from app.domain.services.native_numeric_line_corrobator import NativeNumericLine
 LINE = "835271604927490638172754217954806473963407251884"
 ITF = "84680000006096900481000112943786092506903643"
 INVALID_CODE = "PAYMENT_LINE_INVALID_STRUCTURE"
+
+
+@pytest.mark.parametrize("prefix", ["5", "7"])
+@pytest.mark.parametrize(("native_case", "expected"), [
+    ("aligned", BarcodeLineComparisonStatus.OBSERVED_MISMATCH),
+    ("different_digit", BarcodeLineComparisonStatus.INCONCLUSIVE),
+    ("different_row", BarcodeLineComparisonStatus.INCONCLUSIVE),
+    ("missing_native_block", BarcodeLineComparisonStatus.INCONCLUSIVE),
+    ("misaligned_native_block", BarcodeLineComparisonStatus.INCONCLUSIVE),
+    ("remote_duplicate", BarcodeLineComparisonStatus.OBSERVED_MISMATCH),
+    ("missing", BarcodeLineComparisonStatus.INCONCLUSIVE),
+    ("adjacent_itf", BarcodeLineComparisonStatus.INCONCLUSIVE),
+])
+def test_literal_caption_with_weak_ocr_requires_native_confirmation_of_each_block(
+    tmp_path, native_case, expected, prefix,
+):
+    digits = prefix + LINE[1:]
+    blocks = [digits[start:start + 12] for start in range(0, 48, 12)]
+    path = tmp_path / "caption.pdf"
+    with pymupdf.open() as pdf:
+        page = pdf.new_page()
+        if native_case != "missing":
+            for index, block in enumerate(blocks):
+                if native_case == "missing_native_block" and index == 3:
+                    continue
+                if native_case == "different_digit" and index == 2:
+                    block = ("0" if block[0] != "0" else "1") + block[1:]
+                x = 40 + index * 65
+                y = 104 if native_case == "different_row" else 96
+                if native_case == "misaligned_native_block" and index == 3:
+                    x += 14
+                page.insert_text((x, y), block, fontsize=8)
+                if native_case == "remote_duplicate":
+                    page.insert_text((x, y + 50), block, fontsize=8)
+        pdf.save(path)
+    context = _context(str(path), (40, 88, 289, 99), digits=digits)
+    context.numeric_line_locations[0].minimum_token_confidence = 20
+    context.printed_numeric_lines = [SimpleNamespace(
+        line_index=1, raw_content=" ".join(blocks), source="ocr",
+    )]
+    context.ocr_text_boxes = [
+        SimpleNamespace(text=block, left=(40 + index * 65) * 2, top=176,
+                        width=108, height=22, page_number=1, confidence=20)
+        for index, block in enumerate(blocks)
+    ]
+    if native_case == "adjacent_itf":
+        context.barcodes.append(context.barcodes[0])
+    [result] = BarcodeNumericLineDetector().compare(context)
+    assert result.status is expected
+    if expected is BarcodeLineComparisonStatus.OBSERVED_MISMATCH:
+        assert result.converted_barcode is None
+        assert context.numeric_line_validations[0].status is NumericLineValidationStatus.INCONCLUSIVE
+        assert "texto nativo" in result.provenance
 
 
 def _pdf(tmp_path: Path, *, line=LINE, count=1, pageno=1) -> tuple[str, tuple]:

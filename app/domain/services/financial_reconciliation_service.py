@@ -54,6 +54,7 @@ class FinancialComparison:
     relation: str  # EQUAL_VALUES | DIFFERENT_VALUES
     linkage: str = "SAME_PAGE_UNCONFIRMED"
     message: str = ""
+    observation_indices: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -63,6 +64,7 @@ class FinancialReconciliationResult:
     message: str
     issues: list[str]
     comparisons: list[FinancialComparison] = field(default_factory=list)
+    decision_comparison_indices: tuple[int, ...] = ()
 
 
 class FinancialReconciliationService:
@@ -182,10 +184,9 @@ class FinancialReconciliationService:
         # Quando há três fontes únicas na mesma página e o total OCR é
         # suficientemente confiável, diferença de valores merece TRIAGEM.
         # A situação não prova vínculo entre instrumentos nem fraude.
-        three_source_difference = any(
-            item.relation == "DIFFERENT_VALUES" and
-            set(item.sources) == {"ITF", "PIX", "PRINTED"}
-            for item in comparisons
+        three_source_difference = tuple(
+            index for index, item in enumerate(comparisons, 1)
+            if item.relation == "DIFFERENT_VALUES" and set(item.sources) == {"ITF", "PIX", "PRINTED"}
         )
         if three_source_difference:
             status = FinancialReconciliationStatus.REVIEW_REQUIRED
@@ -203,12 +204,21 @@ class FinancialReconciliationService:
             if comparison.relation == "DIFFERENT_VALUES":
                 issues.append(comparison.message)
 
+        decision_indices = three_source_difference or tuple(
+            index for index, item in enumerate(comparisons, 1)
+            if {"ITF", "PIX"}.issubset(item.sources)
+            and (
+                status == FinancialReconciliationStatus.REVIEW_REQUIRED and item.relation == "DIFFERENT_VALUES"
+                or status == FinancialReconciliationStatus.CONSISTENT and item.relation == "EQUAL_VALUES"
+            )
+        )
         return FinancialReconciliationResult(
             status=status,
             values=values,
             message=message,
             issues=issues,
             comparisons=comparisons,
+            decision_comparison_indices=decision_indices,
         )
 
     @classmethod
@@ -386,19 +396,23 @@ class FinancialReconciliationService:
     ) -> list[FinancialComparison]:
         """Compara observações por página; nunca presume a mesma cobrança."""
         by_page: dict[int, dict[str, list[FinancialValue]]] = {}
+        indices = {id(value): index for index, value in enumerate(values, 1)}
         for value in values:
             if value.page_number is None:
-                continue
-            if value.source == "PRINTED" and (
-                value.confidence is None or
-                value.confidence < cls._MIN_LOCAL_CONFIDENCE_FOR_COMPARISON
-            ):
                 continue
             by_page.setdefault(value.page_number, {}).setdefault(
                 value.source, []
             ).append(value)
         output: list[FinancialComparison] = []
         for page, sources in sorted(by_page.items()):
+            printed = sources.get("PRINTED", [])
+            if printed and (
+                len({value.amount for value in printed}) != 1
+                or not any(value.confidence is not None
+                           and value.confidence >= cls._MIN_LOCAL_CONFIDENCE_FOR_COMPARISON
+                           for value in printed)
+            ):
+                sources.pop("PRINTED")
             if len(sources) < 2:
                 continue
             # Não comparar arbitrariamente um dos dois ITFs/QR distintos.
@@ -427,6 +441,12 @@ class FinancialReconciliationService:
             output.append(FinancialComparison(
                 page_number=page, sources=ordered, amounts=amounts,
                 relation=relation,
+                observation_indices=tuple(
+                    indices[id(value)] for source in ordered for value in sources[source]
+                    if source != "PRINTED" or (
+                        value.confidence is not None and value.confidence >= cls._MIN_LOCAL_CONFIDENCE_FOR_COMPARISON
+                    )
+                ),
                 message=(
                     f"Página {page}: {formatted}. "
                     "Valores observados na mesma página; vínculo com a "

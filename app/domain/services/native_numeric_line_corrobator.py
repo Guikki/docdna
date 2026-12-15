@@ -33,6 +33,7 @@ class NativeNumericLineCorroborator:
         ocr_top: float,
         ocr_width: float,
         ocr_height: float,
+        ocr_block_rectangles: tuple[tuple[float, float, float, float], ...] = (),
     ) -> bool:
         """O OCR foi renderizado com Matrix(2, 2); nativo usa pontos PDF.
 
@@ -86,12 +87,16 @@ class NativeNumericLineCorroborator:
                     digits = "".join(ch for ch in token if "0" <= ch <= "9")
                     if digits:
                         fragments.append((box, digits))
-                return self._has_unique_positioned_match(fragments, expected_digits, native_rect)
+                block_boxes = tuple(
+                    pymupdf.Rect(x0 / 2, y0 / 2, x1 / 2, y1 / 2)
+                    for x0, y0, x1, y1 in ocr_block_rectangles
+                )
+                return self._has_unique_positioned_match(fragments, expected_digits, native_rect, block_boxes)
         except (OSError, ValueError, RuntimeError, AttributeError):
             # Impossibilidade de ler o PDF não autoriza criar evidência.
             return False
 
-    def _has_unique_positioned_match(self, fragments, expected: str, ocr_rect) -> bool:
+    def _has_unique_positioned_match(self, fragments, expected: str, ocr_rect, block_boxes=()) -> bool:
         if not fragments:
             return False
         fragments.sort(key=lambda item: (item[0].y0, item[0].x0))
@@ -118,21 +123,37 @@ class NativeNumericLineCorroborator:
                     if previous is not None and rect.x0 - previous.x1 > self._MAX_WORD_HORIZONTAL_GAP_PT:
                         break
                     assembled += digits
-                    selected.append(rect)
+                    selected.append((rect, digits))
                     previous = rect
                     if not expected.startswith(assembled):
                         break
                     if assembled == expected:
                         candidate_rect = pymupdf.Rect(
-                            min(r.x0 for r in selected),
-                            min(r.y0 for r in selected),
-                            max(r.x1 for r in selected),
-                            max(r.y1 for r in selected),
+                            min(r.x0 for r, _ in selected),
+                            min(r.y0 for r, _ in selected),
+                            max(r.x1 for r, _ in selected),
+                            max(r.y1 for r, _ in selected),
                         )
-                        if self._aligned(candidate_rect, ocr_rect):
+                        if self._aligned(candidate_rect, ocr_rect) and (
+                            not block_boxes or self._aligned_blocks(selected, block_boxes)
+                        ):
                             matches.add(tuple(round(v, 2) for v in candidate_rect))
                         break
         return len(matches) == 1
+
+    @staticmethod
+    def _aligned_blocks(selected, block_boxes) -> bool:
+        if len(selected) != len(block_boxes):
+            return False
+        for (native, digits), ocr in zip(selected, block_boxes):
+            overlap = native & ocr
+            if (
+                len(digits) != 12
+                or overlap.width < 0.8 * max(native.width, ocr.width)
+                or overlap.height < 0.5 * ocr.height
+            ):
+                return False
+        return True
 
     def _aligned(self, found, expected) -> bool:
         overlap = max(0.0, min(found.x1, expected.x1) - max(found.x0, expected.x0))

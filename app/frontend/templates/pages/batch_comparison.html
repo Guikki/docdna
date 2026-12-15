@@ -43,7 +43,7 @@
     >
         <article class="card comparison-summary-card">
             <span>
-                Severidade predominante
+                Maior severidade comparativa
             </span>
 
             <strong
@@ -394,6 +394,9 @@
                                                 Nenhuma sequência numérica registrada.
                                             </p>
                                         {% endif %}
+                                        {% for reference in document.financial_evidence_references %}
+                                            <a href="/analyses/{{ document.analysis_id }}/investigations/financial#{{ reference }}">Abrir confronto financeiro</a>
+                                        {% endfor %}
                                     </article>
                                 {% endfor %}
                             </div>

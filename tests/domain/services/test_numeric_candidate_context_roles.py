@@ -51,10 +51,20 @@ def test_comparator_preserves_three_roles_and_excludes_only_proven_concatenation
     analyses = [{"id": aid, "barcodes": [NS(format="ITF", content="00104360")],
                  "printed_numeric_lines": lines}
                 for aid, lines in (("a", [payment, fields]), ("b", [unresolved]))]
+    analyses[0]["barcode_line_comparisons"] = [
+        NS(detected_barcode=itf, printed_numeric_line=value, evidence_details={"reference": ref})
+        for itf, value, ref in [
+            ("00104360", payment.normalized_content, "matched-reference"),
+            ("00104361", payment.normalized_content, "other-itf"),
+            ("00104360", fields.normalized_content, "excluded-fields"),
+        ]
+    ]
     [finding] = DuplicateItfDifferentNumericLineComparator().compare(analyses)
     documents = finding.metadata["documents"]
     assert documents[0]["numeric_lines"] == [payment.normalized_content]
     assert documents[1]["numeric_lines"] == [unresolved.normalized_content]
+    assert documents[0]["financial_evidence_references"] == ["matched-reference"]
+    assert documents[1]["financial_evidence_references"] == []
     assert {x["role"] for d in documents for x in d["numeric_line_contexts"]} == {
         "payment_line_candidate", "observed_concatenated_identifiers", "unresolved_numeric_sequence",
     }
@@ -62,3 +72,4 @@ def test_comparator_preserves_three_roles_and_excludes_only_proven_concatenation
     assert "sequência inconclusiva" in text
     assert "candidata de pagamento; vínculo não confirmado" in text
     assert fields.normalized_content not in text
+    assert "matched-reference" in text and "other-itf" not in text and "excluded-fields" not in text

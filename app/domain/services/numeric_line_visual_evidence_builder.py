@@ -191,6 +191,7 @@ class NumericLineVisualEvidenceBuilder:
             width=width,
             height=height,
             confidence=confidence,
+            minimum_token_confidence=min(box.confidence for box in matched_boxes),
             source_image_path=str(source_image_path),
             annotated_image_path=str(annotated_image_path),
             located=True,

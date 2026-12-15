@@ -81,7 +81,7 @@ def _preparar_ambiente(monkeypatch, tmp_path, *, codigo: str | None):
         "BarcodeNumericLineDetector",
         lambda: SimpleNamespace(
             compare=lambda _context: [],
-            analyze=lambda _context: [],
+            analyze=lambda _context, *, comparisons: [],
         ),
     )
     monkeypatch.setattr(

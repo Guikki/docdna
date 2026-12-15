@@ -1742,6 +1742,7 @@ class InvestigationViewBuilder:
                 "barcode_line_mismatch_count"
             ]
         )
+        observed_mismatch_count = analysis.get("barcode_line_observed_mismatch_count", 0)
 
         invalid_count = int(
             analysis[
@@ -1789,6 +1790,11 @@ class InvestigationViewBuilder:
                 "estruturalmente inválidas. A revisão "
                 "detalhada desta etapa é recomendada."
             )
+
+        elif observed_mismatch_count:
+            status = InvestigationStatus.ATTENTION
+            status_label = "Incompatibilidade observada"
+            summary = "A linha impressa difere da representação derivada do ITF. Confira as leituras e o vínculo registrados."
 
         elif total_inconclusive > 0:
             status = (

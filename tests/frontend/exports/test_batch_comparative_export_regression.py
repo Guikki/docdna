@@ -10,7 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 from uuid import uuid4
 
-from openpyxl import Workbook
+from openpyxl import Workbook, load_workbook
 
 from app.domain.models.batch import Batch, BatchStatus
 from app.domain.models.batch_document import (
@@ -18,6 +18,8 @@ from app.domain.models.batch_document import (
     BatchDocumentStatus,
 )
 from app.domain.models.batch_result import BatchResult
+from app.domain.models.document_evidence import DocumentEvidence, EvidenceSeverity
+from app.domain.models.evidence_report import EvidenceReport
 from app.domain.services import batch_excel_export_service as export_module
 from app.domain.services.batch_excel_export_service import (
     BatchExcelExportService,
@@ -62,6 +64,37 @@ def _batch(documents: list[BatchDocument]) -> Batch:
             progress_percentage=100.0,
         ),
     )
+
+
+def test_resumo_excel_identifica_maximo_mesmo_com_maioria_informativa(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "REPORTS_DIR", tmp_path)
+    service = BatchExcelExportService()
+    report = EvidenceReport(evidences=[
+        DocumentEvidence(
+            code=f"EXAMPLE_{index}", title="Comparação", description="Observação documental",
+            severity=severity, confidence=1.0, source="SyntheticComparator",
+            document_ids=[], metadata={},
+        )
+        for index, severity in enumerate(
+            (EvidenceSeverity.INFO, EvidenceSeverity.INFO, EvidenceSeverity.MEDIUM)
+        )
+    ])
+    monkeypatch.setattr(
+        service._cross_validation_service, "execute_with_report",
+        lambda _: (SimpleNamespace(findings=[]), report),
+    )
+
+    result = service.export(_batch([]))
+
+    workbook = load_workbook(result["file_path"], read_only=True)
+    try:
+        summary = dict((row[0], row[1]) for row in workbook["00 - Resumo"].values)
+        severities = [row[3] for row in list(workbook["08 - Comparações"].values)[1:]]
+        assert severities.count("Informativo") == 2
+        assert summary["Maior severidade comparativa"] == "Médio"
+        assert "Severidade comparativa predominante" not in summary
+    finally:
+        workbook.close()
 
 
 def test_export_view_repassa_achados_comparativos_sem_alterar_status():

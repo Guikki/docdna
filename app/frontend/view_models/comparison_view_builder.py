@@ -550,6 +550,7 @@ class ComparisonViewBuilder:
                         )
                     ),
                     "numeric_lines": normalized_lines,
+                    "financial_evidence_references": document.get("financial_evidence_references") or [],
                 }
             )
 

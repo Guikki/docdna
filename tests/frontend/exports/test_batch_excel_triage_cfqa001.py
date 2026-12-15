@@ -217,3 +217,34 @@ def test_aba_triagem_e_documentos_mostram_motivo_sem_deslocar_colunas_antigas():
     assert docs_sheet.cell(row=2, column=29).value == record["triage_label"]
     assert docs_sheet.cell(row=2, column=35).value == "00001234000056"
     assert docs_sheet.cell(row=2, column=3).value == "Sem apontamentos"
+
+
+def test_documentos_exibe_estado_sem_promover_alternativa_ocr_a_selecao():
+    from app.domain.services.document_identifier_service import DocumentIdentifierService
+
+    document = _document("fatura.pdf")
+    aid = str(document.analysis_id)
+    readings = [
+        {"kind": "automatic_debit", "value": "381750962477", "source": "OCR_REGION",
+         "confidence": 82, "page_number": 1,
+         "alternative_readings": [{"value": "381750962417", "source": "OCR_BOX", "confidence": 31}]},
+        {"kind": "invoice", "value": "0012345678", "source": "OCR_BOX",
+         "confidence": 30, "page_number": 1},
+        {"kind": "account", "value": "0001122334", "source": "OCR_BOX",
+         "confidence": 90, "page_number": 1},
+    ]
+    export_view = _view(document)
+    export_view["identifier_observations"] = [
+        {**evidence, "analysis_id": aid}
+        for evidence in DocumentIdentifierService().evidence_rows(readings)
+    ]
+    exporter = BatchExcelExportService()
+    exporter._get_analysis = Mock(return_value={})
+    sheet = Workbook().active
+    exporter._build_documents_sheet(
+        worksheet=sheet, batch=SimpleNamespace(documents=[document]),
+        export_view=export_view, triage_by_analysis_id={},
+    )
+    assert sheet.cell(2, 35).value == "0001122334"
+    assert sheet.cell(2, 37).value == "Inconclusivo"
+    assert sheet.cell(2, 38).value == "Ambíguo"

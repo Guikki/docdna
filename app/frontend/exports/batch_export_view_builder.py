@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import Counter
 from typing import Any
 
 from app.domain.models.batch import Batch
@@ -85,6 +86,10 @@ class BatchExportViewBuilder:
             )
         )
 
+        numeric_payment_totals = Counter()
+        for analysis in normalized_analysis_views:
+            numeric_payment_totals.update(dict(analysis.get("numeric_payment_summary", [])))
+
         return {
             "summary": (
                 self._build_summary(
@@ -109,6 +114,7 @@ class BatchExportViewBuilder:
                     normalized_analysis_views
                 )
             ),
+            "numeric_payment_summary": list(numeric_payment_totals.items()),
 
             "prompt_injection": (
                 self._build_prompt_injection(
@@ -585,6 +591,7 @@ class BatchExportViewBuilder:
                         "converted_barcode": None,
 
                         "detected_barcode": None,
+                        "eligibility_label": validation.get("eligibility_label"),
 
                         "message": (
                             validation.get(
@@ -682,6 +689,8 @@ class BatchExportViewBuilder:
                                 "detected_barcode"
                             )
                         ),
+                        "provenance": comparison.get("provenance"),
+                        "evidence_details": comparison.get("evidence_details"),
 
                         "message": (
                             comparison.get(
@@ -1475,6 +1484,8 @@ class BatchExportViewBuilder:
                         location_type_label=(
                             "Observação numérica — campos concatenados"
                             if kind == "concatenated_fields" else
+                            "Leitura numérica ambígua"
+                            if kind == "ambiguous_numeric_sequence" else
                             "Candidata de pagamento — vínculo não confirmado"
                             if kind == "payment_line_candidate" else "Sequência numérica inconclusiva"
                         ),

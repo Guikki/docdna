@@ -487,3 +487,17 @@ def test_sorting_prioritizes_findings_with_more_affected_documents():
         result[1].code
         == "PROMPT_INJECTION"
     )
+def test_aggregation_distinguishes_unestimated_confidence_from_measured_zero():
+    summaries = BatchFindingAggregationService().aggregate([{
+        "id": "a",
+        "evidences": [
+            {"code": "UNESTIMATED", "confidence": None},
+            {"code": "UNESTIMATED", "confidence": float("nan")},
+            {"code": "MEASURED", "confidence": None},
+            {"code": "MEASURED", "confidence": 0.0},
+        ],
+    }])
+    by_code = {item.code: item for item in summaries}
+    assert by_code["UNESTIMATED"].highest_confidence is None
+    assert by_code["UNESTIMATED"].occurrence_count == 2
+    assert by_code["MEASURED"].highest_confidence == 0.0

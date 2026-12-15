@@ -43,7 +43,8 @@ VALIDATOR = NumericLineValidator()
 
 def _collection_barcode() -> str:
     """ITF sintético de arrecadação; não pertence a fatura real."""
-    return "8468" + "00000007045" + "0034" + "7654321098765432109876543"
+    data = "846" + "00000007045" + "0034" + "7654321098765432109876543"
+    return data[:3] + str(VALIDATOR._modulo_10(data)) + data[3:]
 
 
 def _valid_collection_line() -> str:
@@ -132,6 +133,10 @@ def _barcode(*, page=1, content=None):
         barcode_index=4,
         content=content or _collection_barcode(),
         format="ITF",
+        location=SimpleNamespace(
+            page_number=page,
+            bounding_box=SimpleNamespace(x=100, y=250, width=180, height=20),
+        ),
     )
 
 

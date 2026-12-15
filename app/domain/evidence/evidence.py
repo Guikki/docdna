@@ -17,4 +17,5 @@ class Evidence:
     description: str
     severity: EvidenceSeverity
     detector: str
-    confidence: float
+    confidence: float | None
+    evidence_details: dict | None = None

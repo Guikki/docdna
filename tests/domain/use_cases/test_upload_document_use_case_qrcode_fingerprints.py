@@ -37,6 +37,8 @@ class _FakeBarcodeNumericLineDetector:
     def analyze(
         self,
         analysis_context,
+        *,
+        comparisons,
     ) -> list:
         return []
 

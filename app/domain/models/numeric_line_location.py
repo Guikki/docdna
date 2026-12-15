@@ -19,3 +19,4 @@ class NumericLineLocation:
 
     located: bool
     message: str
+    minimum_token_confidence: float | None = None

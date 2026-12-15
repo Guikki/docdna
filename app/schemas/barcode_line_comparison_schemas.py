@@ -10,3 +10,5 @@ class BarcodeLineComparisonResponse(BaseModel):
     detected_barcode: str | None
     status: str
     message: str
+    provenance: str | None = None
+    evidence_details: dict | None = None

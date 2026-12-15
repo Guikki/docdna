@@ -83,6 +83,8 @@ def test_tres_fontes_reais_com_valores_distintos_sinalizam_revisao_sem_fraude():
     [comparison] = result.comparisons
     assert comparison.relation == "DIFFERENT_VALUES"
     assert comparison.sources == ("ITF", "PIX", "PRINTED")
+    assert comparison.observation_indices == (1, 2, 3)
+    assert result.decision_comparison_indices == (1,)
     assert comparison.linkage == "SAME_PAGE_UNCONFIRMED"
     assert "fraude" not in result.message.lower() or "não" in result.message.lower()
     assert "não estão demonstradas" in result.message.lower()
@@ -104,6 +106,22 @@ def test_total_impresso_diferente_itf_pix_iguais_gera_triagem_com_vinculo_penden
     )
     assert result.status == FinancialReconciliationStatus.REVIEW_REQUIRED
     assert "mesma cobrança" in result.message
+
+
+def test_total_impresso_conflitante_preserva_par_itf_pix_sem_triagem_tripla():
+    result = _result(
+        barcodes=[_itf(4_983), _pix("49.83")],
+        boxes=[
+            _box("Valor a pagar: R$ 48,83"),
+            _box("Valor a pagar: R$ 49,83", y=200, confidence=65),
+        ],
+    )
+    assert {value.amount for value in _printed(result)} == {Decimal("48.83"), Decimal("49.83")}
+    assert result.status == FinancialReconciliationStatus.CONSISTENT
+    [comparison] = result.comparisons
+    assert comparison.sources == ("ITF", "PIX")
+    assert comparison.observation_indices == (1, 2)
+    assert result.decision_comparison_indices == (1,)
 
 
 def test_total_em_caixa_ocr_isolada_mantem_pagina_e_geometria():
@@ -271,7 +289,7 @@ def test_upload_realmente_encaminha_caixas_ocr_ao_servico(monkeypatch, tmp_path)
         analyze=lambda _context: [],
     ))
     monkeypatch.setattr(upload_module, "BarcodeNumericLineDetector", lambda: SimpleNamespace(
-        compare=lambda _context: [], analyze=lambda _context: [],
+        compare=lambda _context: [], analyze=lambda _context, *, comparisons: [],
     ))
     monkeypatch.setattr(upload_module, "PromptInjectionAnalysisService", lambda: SimpleNamespace(
         analyze=lambda **_kwargs: None,

@@ -182,14 +182,20 @@ class AnalysisContextBuilder:
             regions = identifier_service.propose_ocr_regions(ocr_text_boxes, document_identifiers)
             if regions:
                 region_boxes = OcrReader(language="por").read_regions(source, regions)
-                recovered = identifier_service.extract(ocr_text_boxes=region_boxes)
-                for item in recovered:
-                    item.update(source="OCR_REGION", ocr_configuration={
-                        "render_scale": 4, "psm": 6,
-                        "regions": [r for r in regions if r["page_number"] == item["page_number"]],
-                    })
-                identifier_service.annotate_region_conflicts(recovered, ocr_text_boxes)
-                document_identifiers = identifier_service._deduplicate([*document_identifiers, *recovered])
+                for region in regions:
+                    bounds = tuple(region["bounds_ocr_pixels"])
+                    recovered = identifier_service.extract(ocr_text_boxes=[
+                        box for box in region_boxes
+                        if box.page_number == region["page_number"] and box.region_bounds == bounds
+                    ])
+                    for item in recovered:
+                        item.update(source="OCR_REGION", ocr_configuration={
+                            "render_scale": 4, "psm": 6, "regions": [region],
+                        })
+                    document_identifiers.extend(
+                        identifier_service.annotate_region_conflicts(recovered, ocr_text_boxes, document_identifiers)
+                    )
+            document_identifiers = identifier_service.reconcile(document_identifiers)
             printed_numeric_lines = (
                 PrintedNumericLineReader()
                 .read(

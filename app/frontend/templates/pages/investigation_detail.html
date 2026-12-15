@@ -1284,6 +1284,39 @@
 
     {% elif slug == "financial" %}
 
+        {% if analysis.identifier_evidence %}
+        <section class="card investigation-section">
+            <h2 class="section-title">Leituras de identificadores documentais</h2>
+            <table>
+                <thead>
+                    <tr>
+                        <th>Campo</th><th>Leitura</th><th>Conciliação</th><th>Seleção no documento</th><th>Fonte</th>
+                        <th>Confiança OCR</th><th>Página e posição</th><th>Trecho</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {% for reading in analysis.identifier_evidence %}
+                    <tr>
+                        <td>{{ reading.label }}</td>
+                        <td>{{ reading.value }}</td>
+                        <td>
+                            {{ reading.status_label }} · {{ reading.role }}
+                            {% if reading.role != 'Observada' %} de {{ reading.related_value }}{% endif %}
+                            {% if reading.review_reason %}<br>{{ reading.review_reason }}{% endif %}
+                            {% if reading.comparison_reason %}<br>{{ reading.comparison_reason }}{% endif %}
+                        </td>
+                        <td>{{ reading.selected_value or reading.selection_label }}</td>
+                        <td>{{ reading.source }}{% if reading.provenance %}<br>{{ reading.provenance }}{% endif %}</td>
+                        <td>{{ reading.confidence if reading.confidence is not none else '—' }}</td>
+                        <td>{{ reading.page_number or '—' }} {{ reading.location }}</td>
+                        <td>{{ reading.raw_excerpt or '—' }}</td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </section>
+        {% endif %}
+
         <section class="card investigation-section">
 
             <div class="investigation-section-heading">
@@ -1299,6 +1332,14 @@
                 </div>
 
             </div>
+
+            {% if analysis.numeric_payment_summary %}
+                <ul>
+                    {% for label, count in analysis.numeric_payment_summary %}
+                        <li>{{ label }} · {{ count }}</li>
+                    {% endfor %}
+                </ul>
+            {% endif %}
 
             <div class="produced-object-grid">
 
@@ -1462,16 +1503,10 @@
                             <p class="investigation-validation__number">
                                 {{ validation.normalized_content }}
                             </p>
-                              {% if validation.contextual_kind == "concatenated_fields" %}
-                              <p>Campos concatenados — observação preservada, sem uso como linha de pagamento.</p>
-                              <p>{{ validation.contextual_metadata.reason }}</p>
-                              {% elif validation.contextual_kind == "payment_line_candidate" %}
-                              <p>Candidata de pagamento — vínculo não confirmado.</p>
-                              <p>{{ validation.contextual_metadata.reason }}</p>
-                              {% elif validation.contextual_kind == "unresolved_numeric_sequence" %}
-                              <p>Sequência numérica inconclusiva.</p>
-                              <p>{{ validation.contextual_metadata.reason }}</p>
-                              {% endif %}
+                            {% if validation.eligibility_label %}
+                                <p>{{ validation.eligibility_label }}</p>
+                                <p>{{ validation.contextual_metadata.reason }}</p>
+                            {% endif %}
 
                             <dl
                                 class="
@@ -1553,6 +1588,7 @@
         </section>
 
         {% if analysis.barcode_line_comparisons %}
+            <a href="/analyses/{{ analysis.id }}/forensic-review">Abrir revisão de evidências financeiras</a>
 
             <section class="card investigation-section">
 
@@ -1574,7 +1610,7 @@
 
                     {% for comparison in analysis.barcode_line_comparisons %}
 
-                        <article class="investigation-static-item">
+                        <article class="investigation-static-item"{% if comparison.evidence_details %} id="{{ comparison.evidence_details.reference }}"{% endif %}>
 
                             <strong>
                                 Sequência
@@ -1586,16 +1622,39 @@
                             <span>
                                 {{ comparison.message }}
                             </span>
+                            {% if comparison.status == "observed_mismatch" %}
+                                <small>Validação normativa · {{ comparison.validation_status_label }}</small>
+                                <small>Alcance · comparação documental entre a linha impressa e o ITF</small>
+                            {% endif %}
 
                             <small class="investigation-break-value">
                                 Linha:
                                 {{ comparison.printed_numeric_line }}
                             </small>
 
-                            <small class="investigation-break-value">
-                                Código convertido:
-                                {{ comparison.converted_barcode }}
-                            </small>
+                            {% if comparison.converted_barcode %}
+                                <small class="investigation-break-value">
+                                    Código convertido:
+                                    {{ comparison.converted_barcode }}
+                                </small>
+                            {% endif %}
+                            {% if comparison.detected_barcode %}
+                                <small class="investigation-break-value">
+                                    ITF detectado: {{ comparison.detected_barcode }}
+                                </small>
+                            {% endif %}
+                            {% if comparison.provenance %}
+                                <small class="investigation-break-value">{{ comparison.provenance }}</small>
+                            {% endif %}
+                            {% if comparison.evidence_details %}
+                                <br><small class="investigation-break-value">Referência da evidência · {{ comparison.evidence_details.reference }}</small>
+                                {% if comparison.finding_reference %}
+                                    <a href="/analyses/{{ analysis.id }}/forensic-review?finding={{ comparison.finding_reference | urlencode }}">Examinar achado e destaques</a>
+                                {% endif %}
+                                {% if comparison.line_index in analysis.numeric_line_locations | map(attribute='line_index') | list %}
+                                    <a href="#numeric-line-location-{{ comparison.line_index }}">Ver localização da linha</a>
+                                {% endif %}
+                            {% endif %}
 
                         </article>
 
@@ -1630,6 +1689,7 @@
                     {% for location in analysis.numeric_line_locations %}
 
                         <article
+                            id="numeric-line-location-{{ location.line_index }}"
                             class="
                                 investigation-location
                                 {% if location.located %}
@@ -4141,6 +4201,7 @@
                                     </dt>
 
                                     <dd>
+                                        {% if evidence.confidence is not none %}
                                         {{
                                             "%.0f"
                                             |format(
@@ -4148,9 +4209,20 @@
                                                 * 100
                                             )
                                         }}%
+                                        {% else %}
+                                            Sem estimativa
+                                        {% endif %}
                                     </dd>
                                 </div>
 
+                                {% if evidence.evidence_details %}
+                                    <div>
+                                        <dt>Evidência financeira</dt>
+                                        <dd>
+                                            <a href="/analyses/{{ analysis.id }}/forensic-review?finding={{ evidence.evidence_details.reference | urlencode }}">Página {{ evidence.evidence_details.page }} · Examinar achado e destaques</a>
+                                        </dd>
+                                    </div>
+                                {% endif %}
                             </dl>
 
                         </article>

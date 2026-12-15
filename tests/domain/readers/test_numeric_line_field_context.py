@@ -27,6 +27,8 @@ def _read(boxes, text):
 @pytest.mark.parametrize("values,labels", [
     (("123456789012", "00001234567890", "00009876543210"),
      ("Débito Automático", "Nº da Conta", "Nº da Fatura")),
+        (("123456789012", "000012345678901", "000098765432109"),
+         ("Débito Automático", "Nº da Conta", "Nº da Fatura")),
     (("812345678901", "234567890123", "345678901234", "456789012345"),
      ("Débito Automático", "Nº da Conta", "Nº da Fatura", "Código Cliente")),
 ])
@@ -41,7 +43,7 @@ def test_labeled_cells_are_preserved_as_observation_but_not_payment_candidate(va
     assert getattr(line, "contextual_kind", "unclassified") == "concatenated_fields"
     assert line.contextual_metadata["page_number"] == 1
     assert len({f["kind"] for f in line.contextual_metadata["fields"]}) == len(values)
-    assert NumericLineValidator().validate(line).status.value == "inconclusive"
+    assert NumericLineValidator().validate(line).status.value == "not_applicable"
 
 
 @pytest.mark.parametrize("mode", ["no_labels", "different_pages", "different_rows", "rotated"])
@@ -73,7 +75,7 @@ def test_proven_fields_do_not_enter_payment_validation_or_either_comparison_path
     line = PrintedNumericLine(1, "ocr", "8" * 48, "8" * 48, 48,
                               contextual_kind="concatenated_fields")
     validation = NumericLineValidator().validate(line)
-    assert validation.status.value == "inconclusive"
+    assert validation.status.value == "not_applicable"
     assert validation.validation_method is None
     assert "posicional" in validation.message
     comparator = DuplicateItfDifferentNumericLineComparator()
@@ -138,6 +140,27 @@ def test_low_confidence_field_labels_do_not_suppress_numeric_candidate():
         label.confidence = 20
     [line] = _read(boxes + labels, " ".join(values))
     assert line.contextual_kind == "unclassified"
+
+
+def test_ambiguous_and_weak_local_fields_do_not_retype_a_40_digit_observation():
+    values = ("123456789012", "00001234567890", "00009876543210")
+    labels = ("Débito Automático", "Nº da Conta", "Nº da Fatura")
+    boxes = [_box(v, 100 + i * 160, 125) for i, v in enumerate(values)]
+    fields = DocumentIdentifierService().extract(ocr_text_boxes=boxes + [
+        _box(label, 100 + i * 160, 100) for i, label in enumerate(labels)
+    ])
+    for field in fields:
+        if field["kind"] == "automatic_debit":
+            field.update(reading_status="AMBIGUOUS", reading_conflict=True)
+        if field["kind"] == "account":
+            field["confidence"] = 79
+    [line] = PrintedNumericLineReader().read(
+        NS(content=""), NS(content=" ".join(values)), ocr_text_boxes=boxes,
+        identifier_observations=fields,
+    )
+    assert line.digit_count == 40
+    assert line.contextual_kind == "unclassified"
+    assert NumericLineValidator().validate(line).status.value == "inconclusive"
 
 
 def test_native_numeric_observation_uses_native_geometry_not_ocr_boxes():

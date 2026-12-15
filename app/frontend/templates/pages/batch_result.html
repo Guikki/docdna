@@ -441,7 +441,7 @@
                 >
                     <article>
                         <span>
-                            Severidade predominante
+                            Maior severidade comparativa
                         </span>
 
                         <strong
@@ -464,25 +464,18 @@
                         </strong>
                     </article>
 
-                    <article>
-                        <span>
-                            Severidade alta
-                        </span>
-
-                        <strong>
-                            {{ evidence_report.high }}
-                        </strong>
-                    </article>
-
-                    <article>
-                        <span>
-                            Informativos
-                        </span>
-
-                        <strong>
-                            {{ evidence_report.info }}
-                        </strong>
-                    </article>
+                    {% for label, count in [
+                        ('Críticos', evidence_report.critical),
+                        ('Altos', evidence_report.high),
+                        ('Médios', evidence_report.medium),
+                        ('Baixos', evidence_report.low),
+                        ('Informativos', evidence_report.info),
+                    ] if count %}
+                        <article>
+                            <span>{{ label }}</span>
+                            <strong>{{ count }}</strong>
+                        </article>
+                    {% endfor %}
                 </div>
 
                 <div class="evidence-dashboard__actions">
@@ -672,6 +665,35 @@
                                     <p class="batch-document__error">
                                         {{ document.error_message }}
                                     </p>
+                                {% endif %}
+
+                                {% if document.financial %}
+                                    <details>
+                                        <summary>Linha digitável e ITF</summary>
+                                        <ul>
+                                            {% for label, count in document.financial.summary %}
+                                                <li>{{ label }} · {{ count }}</li>
+                                            {% endfor %}
+                                        </ul>
+                                        <ul>
+                                            {% for comparison in document.financial.comparisons %}
+                                                <li class="investigation-break-value" style="overflow-wrap: anywhere">
+                                                    {{ comparison.status_label }} · {{ comparison.printed_numeric_line }}
+                                                    {% if comparison.detected_barcode %} · ITF {{ comparison.detected_barcode }}{% endif %}
+                                                    <br>{{ comparison.message }}
+                                                    {% if comparison.status == "observed_mismatch" %}
+                                                        <br><small>Validação normativa · {{ comparison.validation_status_label }}</small>
+                                                        <br><small>Alcance · comparação documental entre a linha impressa e o ITF</small>
+                                                    {% endif %}
+                                                    {% if comparison.provenance %}<br><small>{{ comparison.provenance }}</small>{% endif %}
+                                                    {% if comparison.evidence_details %}<br><small>Referência da evidência · {{ comparison.evidence_details.reference }}</small>{% endif %}
+                                                    {% if comparison.finding_reference %}
+                                                        <br><a href="/analyses/{{ document.analysis_id }}/forensic-review?finding={{ comparison.finding_reference | urlencode }}">Examinar achado e destaques</a>
+                                                    {% endif %}
+                                                </li>
+                                            {% endfor %}
+                                        </ul>
+                                    </details>
                                 {% endif %}
 
                             </div>

@@ -10,3 +10,5 @@ class OcrTextBox:
     top: int
     width: int
     height: int
+    region_bounds: tuple[float, float, float, float] | None = None
+    page_rotation: int = 0

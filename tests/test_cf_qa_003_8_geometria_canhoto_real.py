@@ -6,6 +6,8 @@ sem transformar os números dos documentos analisados em regras de produção.
 from decimal import Decimal
 from types import SimpleNamespace as NS
 
+import pytest
+
 from app.domain.services.financial_reconciliation_service import (
     FinancialReconciliationService, FinancialReconciliationStatus,
 )
@@ -125,15 +127,18 @@ def test_fatura_nao_recebe_identificador_de_outra_pagina():
     assert not any(v["kind"] == "invoice" for v in identifiers(data))
 
 
-def test_comparador_enxerga_fatura_repetida_depois_da_extracao():
-    a = identifiers(receipt_rows())
-    x = identifiers(receipt_rows())
+@pytest.mark.parametrize("confidence, expected", [(95, True), (42, False)])
+def test_comparador_exige_confianca_para_confirmar_fatura_repetida(confidence, expected):
+    rows = receipt_rows()
+    next(box for box in rows if box.text == "Fatura").confidence = confidence
+    a = identifiers(rows)
+    x = identifiers(rows)
     result = DocumentIdentifierService().compare([
         {"id": "A", "original_filename": "a.pdf", "document_identifiers": a},
         {"id": "B", "original_filename": "b.pdf", "document_identifiers": x},
     ])
     assert any(v["kind"] == "invoice" and v["relation"] == "EXACT"
-               for v in result)
+               for v in result) == expected
 
 
 def test_same_page_financial_comparison_does_not_claim_fraud():

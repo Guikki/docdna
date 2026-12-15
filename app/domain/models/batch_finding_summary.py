@@ -36,7 +36,7 @@ class BatchFindingSummary:
 
     affected_document_ids: tuple[str, ...]
 
-    highest_confidence: float = 0.0
+    highest_confidence: float | None = None
 
     def __post_init__(self) -> None:
         normalized_code = self.code.strip().upper()
@@ -79,7 +79,7 @@ class BatchFindingSummary:
                 "0.0 and 100.0."
             )
 
-        if not 0.0 <= self.highest_confidence <= 1.0:
+        if self.highest_confidence is not None and not 0.0 <= self.highest_confidence <= 1.0:
             raise ValueError(
                 "highest_confidence must be between 0.0 and 1.0."
             )

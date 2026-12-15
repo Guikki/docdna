@@ -433,11 +433,10 @@ class BatchExcelExportService:
         for analysis in analyses:
             aid = str(analysis.get("id") or analysis.get("analysis_id") or "")
             filename = str(analysis.get("original_filename") or analysis.get("filename") or "")
-            for observation in (analysis.get("document_identifiers") or []):
-                if isinstance(observation, dict):
-                    identifier_observations.append({
-                        **observation, "analysis_id": aid, "filename": filename,
-                    })
+            for observation in DocumentIdentifierService().evidence_rows(analysis.get("document_identifiers") or []):
+                identifier_observations.append({
+                    **observation, "analysis_id": aid, "filename": filename,
+                })
 
         finding_summaries = (
             self
@@ -660,7 +659,7 @@ class BatchExcelExportService:
                 exported_images,
             ),
             (
-                "Severidade comparativa predominante",
+                "Maior severidade comparativa",
                 (
                     self._translate_severity(
                         highest_severity
@@ -725,6 +724,7 @@ class BatchExcelExportService:
                 exported_financial_reconciliation,
             ),
         ])
+        rows.extend(export_view.get("numeric_payment_summary", []))
 
         for row in rows:
             worksheet.append(
@@ -770,8 +770,7 @@ class BatchExcelExportService:
         relevant_codes = {
             "DUPLICATE_ITF": "Código ITF repetido entre documentos",
             "DUPLICATE_ITF_DIFFERENT_NUMERIC_LINE": (
-                "Mesmo ITF com candidatos numéricos diferentes; "
-                "confirmar se são linhas digitáveis"
+                "Mesmo ITF em documentos com sequências observadas distintas; vínculo financeiro indeterminado"
             ),
             "QRCODE_EXACT_MATCH": (
                 "QR Code com mesmo conteúdo decodificado e mesmo hash de imagem"
@@ -857,7 +856,7 @@ class BatchExcelExportService:
                 continue
             counters = financial_by_analysis.setdefault(
                 analysis_id,
-                {"invalid": 0, "mismatch": 0, "inconclusive": 0},
+                {"invalid": 0, "mismatch": 0, "observed_mismatch": 0, "inconclusive": 0},
             )
             status = str(item.get("status") or "").lower().strip()
             record_type = item.get("record_type")
@@ -865,7 +864,9 @@ class BatchExcelExportService:
                 counters["invalid"] += 1
             elif record_type == "comparison" and status == "mismatch":
                 counters["mismatch"] += 1
-            elif status in ("inconclusive", "not_applicable"):
+            elif record_type == "comparison" and status == "observed_mismatch":
+                counters["observed_mismatch"] += 1
+            elif status == "inconclusive":
                 counters["inconclusive"] += 1
 
         export_documents = {
@@ -881,6 +882,7 @@ class BatchExcelExportService:
             counts = financial_by_analysis.get(analysis_id, {})
             invalid_count = counts.get("invalid", 0)
             mismatch_count = counts.get("mismatch", 0)
+            observed_mismatch_count = counts.get("observed_mismatch", 0)
             inconclusive_count = counts.get("inconclusive", 0)
             codes = sorted(codes_by_analysis.get(analysis_id, set()))
             reasons = [relevant_codes[code] for code in codes]
@@ -945,15 +947,20 @@ class BatchExcelExportService:
                     f"{inconclusive_count} registro(s) financeiro(s) "
                     "inconclusivo(s), sem confirmação de divergência"
                 )
+            if observed_mismatch_count:
+                reasons.append(
+                    f"{observed_mismatch_count} incompatibilidade(s) observada(s) linha × ITF (ver 04 - Financeiro)"
+                )
 
             if not analysis_id or not exported:
                 priority = 4
                 label = "Sem resultado individual disponível"
-            elif mismatch_count or invalid_count or contextual_count or (
-                "DUPLICATE_ITF_DIFFERENT_NUMERIC_LINE" in codes
-            ):
+            elif mismatch_count or invalid_count or contextual_count:
                 priority = 1
                 label = "Revisar inconsistências sinalizadas"
+            elif observed_mismatch_count:
+                priority = 2
+                label = "Conferir incompatibilidade observada"
             elif reconciliation_status == "REVIEW_REQUIRED":
                 priority = 2
                 label = "Conferir diferença entre valores codificados"
@@ -986,6 +993,7 @@ class BatchExcelExportService:
                 "invalid_count": invalid_count,
                 "contextual_invalid_count": contextual_count,
                 "mismatch_count": mismatch_count,
+                "observed_mismatch_count": observed_mismatch_count,
                 "inconclusive_count": inconclusive_count,
                 "triage_priority": priority,
                 "triage_label": label,
@@ -1205,9 +1213,14 @@ class BatchExcelExportService:
             aid = str(item.get("analysis_id") or "")
             kind = str(item.get("kind") or "")
             if aid and kind:
-                identifier_by_id.setdefault(aid, {}).setdefault(kind, []).append(
-                    str(item.get("value") or "")
-                )
+                status = item.get("selection_status")
+                if status is None:
+                    display = str(item.get("value") or "")
+                elif status == "CONFIRMED":
+                    display = str(item["selected_value"])
+                else:
+                    display = DocumentIdentifierService.selection_label(status)
+                identifier_by_id.setdefault(aid, {}).setdefault(kind, []).append(display)
 
         for batch_document in batch.documents:
             analysis_id_key = (
@@ -1601,6 +1614,9 @@ class BatchExcelExportService:
             "Título", "Descrição", "Severidade", "Detector", "Confiança",
             "Natureza do registro", "Simbologia", "Conteúdo decodificado",
             "Comprimento", "Página", "Condição técnica",
+            "Referência da evidência", "Confiança OCR (0–100)",
+            "Mínimo OCR por token (0–100)", "Caixa da linha (OCR 2×)",
+            "Caixa do ITF (PDF)", "Suporte à leitura",
         ]
         worksheet.append(headers)
         exported_evidences = 0
@@ -1618,6 +1634,7 @@ class BatchExcelExportService:
                     self._safe_attribute(evidence, "severity")
                 )
                 confidence = self._safe_attribute(evidence, "confidence")
+                details = self._safe_attribute(evidence, "evidence_details") or {}
                 worksheet.append([
                     filename,
                     analysis_id,
@@ -1629,9 +1646,15 @@ class BatchExcelExportService:
                         self._safe_attribute(evidence, "detector")
                         or self._safe_attribute(evidence, "source")
                     ),
-                    self._format_confidence(confidence),
+                    self._format_confidence(confidence) if confidence is not None else None,
                     "Achado original do detector",
-                    None, None, None, None, None,
+                    details.get("barcode_format"), None, None,
+                    details.get("page"), details.get("technical_rule"),
+                    details.get("reference"), details.get("ocr_confidence"),
+                    details.get("ocr_minimum_confidence"),
+                    str(details["line_bounds_ocr"]) if details.get("line_bounds_ocr") else None,
+                    str(details["itf_bounds_pdf"]) if details.get("itf_bounds_pdf") else None,
+                    details.get("reading_support"),
                 ])
                 exported_evidences += 1
 
@@ -1676,11 +1699,14 @@ class BatchExcelExportService:
                 self._safe_financial_excel_text(item.get("analysis_id")),
                 "DOCUMENT_IDENTIFIER_OBSERVED",
                 self._safe_financial_excel_text(item.get("label")),
-                f"{item.get('label')}: {value}. Fonte: {source}. "
-                "Leitura observacional, ainda sujeita à confirmação. "
-                + (str(item.get("review_reason")) + " Leituras alternativas: "
-                   + ", ".join(str(r.get("value")) for r in item.get("alternative_readings", []))
-                   if item.get("reading_conflict") else ""),
+                self._safe_financial_excel_text(
+                    f"{item.get('label')}: {value}. Fonte: {source}. {item.get('provenance') or ''} "
+                    f"{item.get('status_label')} · {item.get('role')} de {item.get('related_value')}. "
+                    f"Seleção no documento: {item.get('selected_value') or item.get('selection_label')}. "
+                    f"{item.get('review_reason') or ''} {item.get('comparison_reason') or ''} "
+                    f"{item.get('location') or ''} "
+                    f"Trecho: {item.get('raw_excerpt') or ''}"
+                ),
                 "Informativo", "DocumentIdentifierService",
                 item.get("confidence"),
                 "Campo documental identificado (observacional, não comprova fraude)",
@@ -1700,7 +1726,7 @@ class BatchExcelExportService:
         )
         self._set_column_widths(
             worksheet,
-            [38, 38, 32, 44, 78, 18, 40, 16, 45, 22, 74, 16, 12, 68],
+            [38, 38, 32, 44, 78, 18, 40, 16, 45, 22, 74, 16, 12, 68, 76, 24, 28, 32, 32, 68],
         )
         self._add_excel_table(
             worksheet=worksheet, table_name="DocDNA_Evidencias",
@@ -1732,11 +1758,17 @@ class BatchExcelExportService:
             "SHA-256 do conteúdo", "Limitações / observações",
             "Posição X (PDF)", "Posição Y (PDF)",
             "Largura (PDF)", "Altura (PDF)",
+            "Referência da evidência", "SHA-256 do PDF", "Fonte da linha",
+            "Linha X1 (OCR 2×)", "Linha Y1 (OCR 2×)",
+            "Linha X2 (OCR 2×)", "Linha Y2 (OCR 2×)",
+            "Confiança OCR (0–100)", "Mínimo OCR por token (0–100)",
+            "Suporte à leitura", "Validação normativa",
         ]
         worksheet.append(headers)
         records = export_view.get("financial", []) or []
 
         for record in records:
+            details = record.get("evidence_details") or {}
             worksheet.append([
                 record.get("filename"),
                 record.get("analysis_id"),
@@ -1752,7 +1784,26 @@ class BatchExcelExportService:
                 record.get("converted_barcode"),
                 record.get("detected_barcode"),
                 record.get("message"),
-            ] + [None] * (len(headers) - 14))
+                details.get("barcode_format"),
+                None,
+                None,
+                details.get("page"),
+                details.get("technical_rule"),
+                None,
+                None,
+                record.get("provenance"),
+                None,
+                record.get("eligibility_label"),
+                *(details.get("itf_bounds_pdf") or (None,) * 4),
+                details.get("reference"),
+                details.get("pdf_sha256"),
+                details.get("line_source"),
+                *(details.get("line_bounds_ocr") or (None,) * 4),
+                details.get("ocr_confidence"),
+                details.get("ocr_minimum_confidence"),
+                details.get("reading_support"),
+                details.get("normative_status"),
+            ])
 
         # Cada código decodificado é visível mesmo quando não existe
         # linha de arrecadação de 44 dígitos nem reconciliação financeira.
@@ -1851,6 +1902,7 @@ class BatchExcelExportService:
             38, 38, 34, 16, 18, 64, 28, 44, 26, 14, 14,
             60, 70, 76, 23, 74, 19, 16, 70, 22, 22,
             44, 65, 68, 20, 20, 22, 22,
+            76, 66, 22, 20, 20, 20, 20, 24, 28, 76, 26,
         ])
         self._add_excel_table(
             worksheet=worksheet, table_name="DocDNA_Financeiro",
@@ -3014,6 +3066,9 @@ class BatchExcelExportService:
             formatted_documents.append(
                 f"{filename}: {normalized_lines}"
             )
+            references = document.get("financial_evidence_references") or []
+            if references:
+                formatted_documents[-1] += f" · Referências financeiras: {self._join_values(references)}"
 
         return "\n\n".join(
             formatted_documents
@@ -3116,7 +3171,9 @@ class BatchExcelExportService:
                 " [candidata de pagamento; vínculo não confirmado]"
                 if self._safe_attribute(line, "contextual_kind") == "payment_line_candidate" else
                 " [sequência numérica inconclusiva]"
-                if self._safe_attribute(line, "contextual_kind") == "unresolved_numeric_sequence" else ""
+                if self._safe_attribute(line, "contextual_kind") == "unresolved_numeric_sequence" else
+                " [leitura numérica ambígua]"
+                if self._safe_attribute(line, "contextual_kind") == "ambiguous_numeric_sequence" else ""
             )
             for line in lines
         ]

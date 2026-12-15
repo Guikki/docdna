@@ -54,6 +54,8 @@ class DuplicateItfDifferentNumericLineComparator(
                              if self._read_value(line, "contextual_kind") == "concatenated_fields"
                              else "payment_line_candidate"
                              if self._read_value(line, "contextual_kind") == "payment_line_candidate"
+                             else "ambiguous_numeric_sequence"
+                             if self._read_value(line, "contextual_kind") == "ambiguous_numeric_sequence"
                              else "unresolved_numeric_sequence"),
                     "provenance": self._read_value(line, "contextual_metadata") or {},
                 } for line in analysis.get("printed_numeric_lines", [])],
@@ -62,7 +64,10 @@ class DuplicateItfDifferentNumericLineComparator(
             for itf in itfs:
                 grouped_documents[itf][
                     analysis_id
-                ] = document_data
+                ] = {
+                    **document_data,
+                    "financial_evidence_references": self._financial_references(analysis, itf, numeric_lines),
+                }
 
         findings: list[CrossValidationFinding] = []
 
@@ -119,15 +124,16 @@ class DuplicateItfDifferentNumericLineComparator(
                         "as sequências numéricas capturadas nesses "
                         "documentos não são iguais. Campos concatenados "
                         "comprovados foram excluídos desta comparação. "
-                        "As demais sequências são candidatas; a diferença "
-                        "não demonstra adulteração nem vínculo com a mesma cobrança."
+                        "A diferença é documental e inclui observações com classificação "
+                        "inconclusiva. O vínculo financeiro permanece indeterminado."
                     ),
-                    severity=CrossValidationSeverity.HIGH,
+                    severity=CrossValidationSeverity.MEDIUM,
                     confidence=1.0,
                     comparator=self.__class__.__name__,
                     document_ids=document_ids,
                     metadata={
                         "itf": itf,
+                        "confidence_scope": "exact_itf_and_observed_numeric_values",
                         "document_count": len(
                             documents_with_lines
                         ),
@@ -138,6 +144,19 @@ class DuplicateItfDifferentNumericLineComparator(
             )
 
         return findings
+
+    def _financial_references(self, analysis, itf, numeric_lines):
+        references = set()
+        for comparison in analysis.get("barcode_line_comparisons", []) or []:
+            if (
+                self._read_value(comparison, "detected_barcode") != itf
+                or self._read_value(comparison, "printed_numeric_line") not in numeric_lines
+            ):
+                continue
+            details = self._read_value(comparison, "evidence_details") or {}
+            if details.get("reference"):
+                references.add(details["reference"])
+        return sorted(references)
 
     def _extract_itfs(
         self,

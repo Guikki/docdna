@@ -4,9 +4,17 @@ from app.domain.models.numeric_line_validation import (
     NumericLineValidationStatus,
 )
 from app.domain.models.printed_numeric_line import PrintedNumericLine
+from app.domain.rules.numeric_line_converter import NumericLineConverter
 
 
 class NumericLineValidator:
+
+    @staticmethod
+    def has_collection_header(content: str) -> bool:
+        return (
+            len(content) >= 3 and content.isascii() and content.isdecimal()
+            and content[0] == "8" and content[1] in "12345679"
+        )
 
     def validate(
         self,
@@ -19,7 +27,7 @@ class NumericLineValidator:
             return NumericLineValidation(
                 line_index=line.line_index, normalized_content=content,
                 line_type=NumericLineType.UNKNOWN,
-                status=NumericLineValidationStatus.INCONCLUSIVE,
+                status=NumericLineValidationStatus.NOT_APPLICABLE,
                 digit_count=digit_count, validation_method=None,
                 valid_check_digits=0, total_check_digits=0,
                 message="Campos identificadores concatenados por evidência posicional. "
@@ -42,10 +50,26 @@ class NumericLineValidator:
             valid_check_digits=0,
             total_check_digits=0,
             message=(
-                "A sequência não corresponde aos formatos estruturais "
-                "de 47 ou 48 dígitos atualmente reconhecidos."
+                "A sequência de 48 dígitos não inicia com 8, "
+                "prefixo do formato de arrecadação reconhecido."
+                if digit_count == 48 else
+                f"Comprimento de {digit_count} dígitos fora dos formatos "
+                "reconhecidos de 47 ou 48 dígitos."
             ),
         )
+
+    def collection_line_from_barcode(self, content: str) -> str | None:
+        """Reconstrói os quatro blocos de um código de arrecadação com DV geral íntegro."""
+        if (
+            len(content) != 44 or not self.has_collection_header(content)
+            or content[2] not in "6789"
+        ):
+            return None
+        calculator = self._modulo_10 if content[2] in "67" else self._modulo_11_collection
+        if calculator(content[:3] + content[4:]) != int(content[3]):
+            return None
+        blocks = [content[start:start + 11] for start in range(0, 44, 11)]
+        return "".join(block + str(calculator(block)) for block in blocks)
 
     def _validate_bank_slip(
         self,
@@ -80,7 +104,7 @@ class NumericLineValidator:
             valid_check_digits=valid_check_digits,
             total_check_digits=3,
             message=(
-                "Linha digitável bancária estruturalmente válida."
+                "Dígitos verificadores dos três campos da linha bancária conferem."
                 if status == NumericLineValidationStatus.VALID
                 else (
                     "A sequência possui 47 dígitos, mas um ou mais "
@@ -95,6 +119,19 @@ class NumericLineValidator:
     ) -> NumericLineValidation:
         content = line.normalized_content
         reference_digit = content[2]
+
+        if not self.has_collection_header(content):
+            return NumericLineValidation(
+                line_index=line.line_index,
+                normalized_content=content,
+                line_type=NumericLineType.COLLECTION,
+                status=NumericLineValidationStatus.INCONCLUSIVE,
+                digit_count=48,
+                validation_method=None,
+                valid_check_digits=0,
+                total_check_digits=0,
+                message="O cabeçalho de arrecadação contém um segmento ou caracteres não reconhecidos.",
+            )
 
         if reference_digit in {"6", "7"}:
             validation_method = "modulo_10"
@@ -111,7 +148,7 @@ class NumericLineValidator:
                 digit_count=48,
                 validation_method=None,
                 valid_check_digits=0,
-                total_check_digits=4,
+                total_check_digits=0,
                 message=(
                     "A sequência possui 48 dígitos e começa com 8, "
                     "mas o identificador de referência é desconhecido."
@@ -134,9 +171,13 @@ class NumericLineValidator:
             if calculator(data) == check_digit:
                 valid_check_digits += 1
 
+        barcode_data = NumericLineConverter.collection_barcode_data(content)
+        has_general_check_digit = self.collection_line_from_barcode(barcode_data) is not None
+        valid_check_digits += has_general_check_digit
+
         status = (
             NumericLineValidationStatus.VALID
-            if valid_check_digits == 4
+            if valid_check_digits == 5
             else NumericLineValidationStatus.INVALID
         )
 
@@ -148,7 +189,7 @@ class NumericLineValidator:
             digit_count=48,
             validation_method=validation_method,
             valid_check_digits=valid_check_digits,
-            total_check_digits=4,
+            total_check_digits=5,
             message=(
                 "Linha digitável de arrecadação estruturalmente válida."
                 if status == NumericLineValidationStatus.VALID

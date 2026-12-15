@@ -14,7 +14,7 @@ EVIDENCE_PRESENTATION_CATALOG: dict[str, dict[str, Any]] = {
             "sequências numéricas distintas"
         ),
         "method_label": (
-            "Comparação entre ITF e sequência numérica"
+            "Sequências observadas em documentos com ITF idêntico"
         ),
     },
     "IMAGE_EXACT_MATCH": {

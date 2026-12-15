@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from math import isfinite
 from typing import Any
 
 from app.domain.models.batch_finding_summary import (
@@ -185,18 +186,14 @@ class BatchFindingAggregationService:
             )
         )
 
-        if confidence == 0.0:
+        if confidence in (None, 0.0):
+            fallback = [
+                self._normalize_confidence(self._read_value(evidence, "confidence"))
+                for evidence in normalized_evidences
+            ]
             confidence = max(
-                (
-                    self._normalize_confidence(
-                        self._read_value(
-                            evidence,
-                            "confidence",
-                        )
-                    )
-                    for evidence in normalized_evidences
-                ),
-                default=0.0,
+                (value for value in fallback if value is not None),
+                default=confidence,
             )
 
         for _ in normalized_evidences:
@@ -278,7 +275,7 @@ class BatchFindingAggregationService:
         code: str,
         title: str,
         analysis_id: str,
-        confidence: float,
+        confidence: float | None,
     ) -> None:
         if code not in accumulators:
             accumulators[code] = {
@@ -286,7 +283,7 @@ class BatchFindingAggregationService:
                 "title": title,
                 "document_ids": set(),
                 "occurrence_count": 0,
-                "highest_confidence": 0.0,
+                "highest_confidence": None,
             }
 
         accumulator = accumulators[
@@ -303,14 +300,9 @@ class BatchFindingAggregationService:
             "occurrence_count"
         ] += 1
 
-        accumulator[
-            "highest_confidence"
-        ] = max(
-            accumulator[
-                "highest_confidence"
-            ],
-            confidence,
-        )
+        previous = accumulator["highest_confidence"]
+        if confidence is not None and (previous is None or confidence > previous):
+            accumulator["highest_confidence"] = confidence
 
     def _build_summary(
         self,
@@ -357,11 +349,9 @@ class BatchFindingAggregationService:
             affected_document_ids=(
                 document_ids
             ),
-            highest_confidence=round(
-                accumulator[
-                    "highest_confidence"
-                ],
-                4,
+            highest_confidence=(
+                round(accumulator["highest_confidence"], 4)
+                if accumulator["highest_confidence"] is not None else None
             ),
         )
 
@@ -425,9 +415,9 @@ class BatchFindingAggregationService:
     def _normalize_confidence(
         self,
         value: Any,
-    ) -> float:
+    ) -> float | None:
         if value is None:
-            return 0.0
+            return None
 
         try:
             confidence = float(
@@ -437,7 +427,10 @@ class BatchFindingAggregationService:
             TypeError,
             ValueError,
         ):
-            return 0.0
+            return None
+
+        if not isfinite(confidence):
+            return None
 
         return min(
             max(

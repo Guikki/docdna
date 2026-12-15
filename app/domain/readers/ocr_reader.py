@@ -1,5 +1,6 @@
 from io import BytesIO
 from dataclasses import replace
+from time import monotonic
 from typing import Any
 
 import pymupdf
@@ -54,7 +55,7 @@ class OcrReader(BaseReader):
                     ocr_data=ocr_data,
                 )
 
-                text_boxes.extend(page_boxes)
+                text_boxes.extend(replace(box, page_rotation=page.rotation) for box in page_boxes)
 
                 if not page_text:
                     continue
@@ -106,6 +107,7 @@ class OcrReader(BaseReader):
                     boxes.append(replace(
                         box, left=round((pixmap.x+box.left)/2), top=round((pixmap.y+box.top)/2),
                         width=round(box.width/2), height=round(box.height/2),
+                        region_bounds=tuple(request["bounds_ocr_pixels"]),
                     ))
         return boxes
 
@@ -125,6 +127,68 @@ class OcrReader(BaseReader):
         image = Image.open(image_bytes)
 
         return image.convert("RGB")
+
+    def read_caption_passes(
+        self, source: str, page_number: int,
+        blocks: tuple[tuple[float, float, float, float], ...], barcode_top: float,
+    ) -> list[list[OcrTextBox]]:
+        """Relê cada bloco isolado em duas configurações e devolve caixas em 2×."""
+        if len(blocks) != 4:
+            return []
+        with pymupdf.open(source) as document:
+            if not 1 <= page_number <= len(document):
+                return []
+            page = document[page_number - 1]
+            if page.rotation:
+                return []
+            rects = [pymupdf.Rect(*(value / 2 for value in block)) for block in blocks]
+            if any(rect.is_empty or not page.rect.contains(rect) or rect.y1 > barcode_top / 2
+                   for rect in rects):
+                return []
+            cuts = [(left.x1 + right.x0) / 2 for left, right in zip(rects, rects[1:])]
+            edges = [page.rect.x0, *cuts, page.rect.x1]
+            clips = [
+                pymupdf.Rect(
+                    max(rect.x0 - 2, edges[i]), rect.y0 - 2,
+                    min(rect.x1 + 2, edges[i + 1]), min(rect.y1 + 2, barcode_top / 2),
+                ) & page.rect
+                for i, rect in enumerate(rects)
+            ]
+            if any(not clip.contains(rect) for clip, rect in zip(clips, rects)):
+                return []
+            if sum(clip.get_area() for clip in clips) > 10_000:
+                return []
+            caption_region = clips[0] | clips[-1]
+            if any(caption_region.intersects(pymupdf.Rect(word[:4]))
+                   for word in page.get_text("words")):
+                return []
+
+            passes = []
+            deadline = monotonic() + 8
+            for scale, psm in ((4, 8), (5, 13)):
+                pass_boxes = []
+                for clip in clips:
+                    pixmap = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), clip=clip, alpha=False)
+                    image = Image.frombytes("RGB", (pixmap.width, pixmap.height), pixmap.samples)
+                    remaining = deadline - monotonic()
+                    if remaining <= 0:
+                        return []
+                    data = pytesseract.image_to_data(
+                        image, lang=self.language, config=f"--psm {psm}",
+                        output_type=Output.DICT, timeout=min(5, remaining),
+                    )
+                    boxes = self._build_text_boxes(data, page_number)
+                    if len(boxes) != 1:
+                        return []
+                    box = boxes[0]
+                    pass_boxes.append(replace(
+                        box, left=round((pixmap.x + box.left) * 2 / scale),
+                        top=round((pixmap.y + box.top) * 2 / scale),
+                        width=round(box.width * 2 / scale),
+                        height=round(box.height * 2 / scale),
+                    ))
+                passes.append(pass_boxes)
+            return passes
 
     def _build_text_boxes(
         self,

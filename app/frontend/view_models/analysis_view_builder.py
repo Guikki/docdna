@@ -2,6 +2,9 @@ import re
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from app.domain.services.document_identifier_service import DocumentIdentifierService
+from app.domain.models.barcode_line_comparison import visual_observation_key
+
 
 BRASILIA_TIMEZONE = timezone(
     timedelta(hours=-3),
@@ -118,6 +121,7 @@ class AnalysisViewBuilder:
                 "confidence": (
                     evidence.confidence
                 ),
+                "evidence_details": getattr(evidence, "evidence_details", None),
             }
             for evidence in evidences
         ]
@@ -129,12 +133,21 @@ class AnalysisViewBuilder:
         )
 
         numeric_observations_by_index = {line.line_index: line for line in printed_numeric_lines}
+        eligibility_labels = {
+            "concatenated_fields": "Campos concatenados",
+            "payment_line_candidate": "Candidata de pagamento com suporte contextual",
+            "unresolved_numeric_sequence": "Sequência numérica inconclusiva",
+            "ambiguous_numeric_sequence": "Leitura numérica ambígua",
+        }
         formatted_numeric_line_validations = [
             {
                 "contextual_kind": getattr(
                     numeric_observations_by_index.get(validation.line_index),
                     "contextual_kind", "unclassified",
                 ),
+                "eligibility_label": eligibility_labels.get(getattr(
+                    numeric_observations_by_index.get(validation.line_index), "contextual_kind", None,
+                )),
                 "contextual_metadata": getattr(
                     numeric_observations_by_index.get(validation.line_index),
                     "contextual_metadata", {},
@@ -199,6 +212,20 @@ class AnalysisViewBuilder:
             in numeric_line_validations
         ]
 
+        validation_status_labels = {
+            validation["line_index"]: validation["status_label"]
+            for validation in formatted_numeric_line_validations
+        }
+        finding_references = {
+            details["reference"] for evidence in evidences
+            if (details := getattr(evidence, "evidence_details", None)) and details.get("reference")
+        }
+        finding_reference_by_observation = {
+            key: details["reference"] for comparison in barcode_line_comparisons
+            if (key := visual_observation_key(comparison)) is not None
+            and (details := getattr(comparison, "evidence_details", None))
+            and details.get("reference") in finding_references
+        }
         formatted_barcode_line_comparisons = [
             {
                 "line_index": (
@@ -244,6 +271,10 @@ class AnalysisViewBuilder:
                 "message": (
                     comparison.message
                 ),
+                "provenance": getattr(comparison, "provenance", None),
+                "evidence_details": getattr(comparison, "evidence_details", None),
+                "finding_reference": finding_reference_by_observation.get(visual_observation_key(comparison)),
+                "validation_status_label": validation_status_labels.get(comparison.line_index),
             }
             for comparison
             in barcode_line_comparisons
@@ -566,6 +597,9 @@ class AnalysisViewBuilder:
                     "original_filename"
                 ]
             ),
+            "identifier_evidence": DocumentIdentifierService().evidence_rows(
+                analysis_data.get("document_identifiers") or []
+            ),
 
             "uploaded_at": (
                 self._format_datetime(
@@ -849,6 +883,28 @@ class AnalysisViewBuilder:
                 getattr(line, "contextual_kind", None) == "concatenated_fields"
                 for line in printed_numeric_lines
             ),
+            "numeric_payment_summary": [
+                ("Observações numéricas", len(printed_numeric_lines)),
+                ("Candidatos com suporte contextual", sum(
+                    getattr(line, "contextual_kind", None) == "payment_line_candidate"
+                    for line in printed_numeric_lines
+                )),
+                ("Concatenações excluídas", sum(
+                    getattr(line, "contextual_kind", None) == "concatenated_fields"
+                    for line in printed_numeric_lines
+                )),
+                ("Linhas válidas", sum(v.status.value == "valid" for v in numeric_line_validations)),
+                ("Linhas inválidas", sum(v.status.value == "invalid" for v in numeric_line_validations)),
+                ("Validações inconclusivas", sum(v.status.value == "inconclusive" for v in numeric_line_validations)),
+                ("Correspondências", sum(c.status.value == "match" for c in barcode_line_comparisons)),
+                ("Incompatibilidades observadas", sum(
+                    c.status.value == "observed_mismatch" for c in barcode_line_comparisons
+                )),
+                ("Comparações inconclusivas", sum(
+                    c.status.value == "inconclusive" for c in barcode_line_comparisons
+                )),
+                ("Divergências confirmadas", sum(c.status.value == "mismatch" for c in barcode_line_comparisons)),
+            ] if printed_numeric_lines else [],
 
             "printed_numeric_line_message": (
                 self
@@ -921,6 +977,9 @@ class AnalysisViewBuilder:
             # e código de barras
             "barcode_line_comparisons": (
                 formatted_barcode_line_comparisons
+            ),
+            "barcode_line_observed_mismatch_count": sum(
+                comparison.status.value == "observed_mismatch" for comparison in barcode_line_comparisons
             ),
 
             "barcode_line_match_count": (
@@ -1445,6 +1504,7 @@ class AnalysisViewBuilder:
         labels = {
             "valid": "Válida",
             "invalid": "Inválida",
+            "not_applicable": "Não aplicável",
             "inconclusive": (
                 "Inconclusiva"
             ),
@@ -1463,6 +1523,8 @@ class AnalysisViewBuilder:
             "match": (
                 "Correspondência confirmada"
             ),
+            "not_applicable": "Não aplicável",
+            "observed_mismatch": "Incompatibilidade observada",
             "mismatch": (
                 "Divergência identificada"
             ),

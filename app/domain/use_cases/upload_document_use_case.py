@@ -186,7 +186,8 @@ class UploadDocumentUseCase:
             barcode_comparison_evidences = (
                 barcode_numeric_line_detector
                 .analyze(
-                    analysis_context
+                    analysis_context,
+                    comparisons=barcode_line_comparisons,
                 )
             )
 
@@ -210,11 +211,13 @@ class UploadDocumentUseCase:
         # Não modifica o score individual e não executa OCR adicional.
         document_identifiers = getattr(analysis_context, "document_identifiers", None)
         if document_identifiers is None:
-            document_identifiers = DocumentIdentifierService().extract(
+            identifier_service = DocumentIdentifierService()
+            document_identifiers = identifier_service.reconcile(identifier_service.extract(
                 ocr_text_boxes=getattr(analysis_context, "ocr_text_boxes", ()) or (),
                 native_text=analysis_context.native_text,
                 ocr=analysis_context.ocr,
-            )
+                normalized_document=analysis_context.normalized_document,
+            ))
 
         # CF-QA 003.9.2: custo controlado em lotes grandes. Apenas PDFs
         # cujo texto nativo normalizado contenha fonte QR ou bits candidatos
@@ -480,6 +483,7 @@ class UploadDocumentUseCase:
             "status": result.status.value,
             "message": result.message,
             "issues": list(result.issues),
+            "decision_comparison_indices": list(result.decision_comparison_indices),
             "values": [
                 {
                     "source": value.source,
@@ -503,6 +507,7 @@ class UploadDocumentUseCase:
                     "amounts": [str(amount) for amount in comparison.amounts],
                     "relation": comparison.relation,
                     "linkage": comparison.linkage,
+                    "observation_indices": list(comparison.observation_indices),
                     "message": comparison.message,
                 }
                 for comparison in result.comparisons

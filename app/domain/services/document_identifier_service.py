@@ -45,6 +45,9 @@ class DocumentIdentifierService:
             r"\s*[:\-]\s*(?P<value>[A-ZÀ-Ü][A-Za-zÀ-ÿ' -]{5,75})", re.I),
     }
     _NON_DIGITS = re.compile(r"\D")
+    _NUMERIC_FRAGMENT = re.compile(r"[\dA-Za-z?*□�.\-/]+")
+    _READABLE_OR_MASKED = re.compile(r"[\d?*□�]")
+    _LOCATION_KEYS = ("left", "top", "width", "height")
     _MAX_ITEMS = 200  # limite por documento; bloqueia OCRs patológicos
     _MAX_MATCHES = 3000  # evita explosão quadrática em lotes extensos
 
@@ -65,24 +68,28 @@ class DocumentIdentifierService:
             # Colunas afastadas na mesma altura não são um único campo.
             for segment in self._split_distant_boxes(line_boxes):
                 text = " ".join(str(self._get(box, "text", "") or "") for box in segment)
-                confidences = [self._number(self._get(box, "confidence")) for box in segment]
-                confidences = [v for v in confidences if v is not None]
-                geometries = [
-                    (self._number(self._get(box, "left")), self._number(self._get(box, "top")),
-                     self._number(self._get(box, "width")), self._number(self._get(box, "height")))
-                    for box in segment
-                ]
-                geometries = [(x,y,w,h) for x,y,w,h in geometries if None not in (x,y,w,h)]
-                left = min((b[0] for b in geometries), default=None)
-                top = min((b[1] for b in geometries), default=None)
-                right = max((b[0]+b[2] for b in geometries), default=None)
-                bottom = max((b[1]+b[3] for b in geometries), default=None)
+                spans = []
+                offset = 0
+                for box in segment:
+                    stop = offset + len(str(self._get(box, "text", "") or ""))
+                    geometry = tuple(self._number(self._get(box, key)) for key in self._LOCATION_KEYS)
+                    spans.append((offset, stop, geometry, self._number(self._get(box, "confidence"))))
+                    offset = stop + 1
                 for item in self._scan_text(text):
+                    start, end = item.pop("_value_span")
+                    field_start, field_end = item.pop("_field_span")
+                    field_boxes = [(geometry, confidence) for begin, stop, geometry, confidence in spans
+                                   if begin < field_end and field_start < stop]
+                    confidences = [confidence for _, confidence in field_boxes]
+                    bounds = self._bounds([geometry for geometry, _ in field_boxes if None not in geometry])
+                    value_boxes = [geometry for begin, stop, geometry, _ in spans
+                                   if begin < end and start < stop and None not in geometry]
                     observations.append({**item, "source": "OCR_BOX", "page_number": page,
-                        "left": left, "top": top,
-                        "width": (right-left) if right is not None and left is not None else None,
-                        "height": (bottom-top) if bottom is not None and top is not None else None,
-                        "confidence": min(confidences) if confidences else None})
+                        "coordinate_system": "ocr_pixels",
+                        "page_rotation": self._get(segment[0], "page_rotation", 0),
+                        "value_region": self._bounds(value_boxes),
+                        **(bounds or dict.fromkeys(self._LOCATION_KEYS)),
+                        "confidence": min(confidences) if confidences and None not in confidences else None})
                     if len(observations) >= self._MAX_ITEMS:
                         return self._deduplicate(observations)
 
@@ -98,12 +105,24 @@ class DocumentIdentifierService:
             content = str(self._get(document, "content", "") or "")
             for line in content.splitlines():
                 for item in self._scan_text(line):
+                    item.pop("_value_span")
+                    item.pop("_field_span")
                     observations.append({**item, "source": source, "page_number": None,
                         "left": None, "top": None, "width": None, "height": None,
                         "confidence": None})
                     if len(observations) >= self._MAX_ITEMS:
                         return self._deduplicate(observations)
         return self._deduplicate(observations)
+
+    @staticmethod
+    def _bounds(boxes: list[tuple]) -> dict | None:
+        if not boxes:
+            return None
+        left = min(x for x, y, w, h in boxes)
+        top = min(y for x, y, w, h in boxes)
+        return {"left": left, "top": top,
+                "width": max(x+w for x, y, w, h in boxes)-left,
+                "height": max(y+h for x, y, w, h in boxes)-top}
 
     @staticmethod
     def _native_boxes(document: Any) -> list[Any]:
@@ -160,9 +179,7 @@ class DocumentIdentifierService:
                                "top": top, "bottom": bottom})
         regions = []
         for group in groups:
-            known = {f.get("kind") for f in observations if f.get("page_number") == group["page"]}
-            missing = group["kinds"] - known
-            if len(group["kinds"]) < 2 or not missing:
+            if len(group["kinds"]) < 2:
                 continue
             row = group["boxes"]
             height = median(float(self._get(b, "height")) for b in row)
@@ -170,40 +187,200 @@ class DocumentIdentifierService:
                 continue
             left = min(float(self._get(b, "left")) for b in row)
             right = max(float(self._get(b, "left"))+float(self._get(b, "width")) for b in row)
+            x0, y0 = max(0, left-2*height), max(0, group["top"]-height)
+            x1, y1 = right+2*height, group["bottom"]+3*height
+            area = {"page_number": group["page"], "value_region": {
+                "left": x0, "top": y0, "width": x1-x0, "height": y1-y0,
+            }}
+            known = {field["kind"] for field in observations
+                     if field.get("page_number") == group["page"]
+                     and not field.get("partial_reading")
+                     and self._reliable_reading(field)
+                     and self._same_location(area, field)}
+            missing = group["kinds"] - known
+            if not missing:
+                continue
             regions.append({"page_number": group["page"], "missing_kinds": sorted(missing),
-                            "bounds_ocr_pixels": (max(0, left-2*height), max(0, group["top"]-height),
-                                                  right+2*height, group["bottom"]+3*height)})
+                            "bounds_ocr_pixels": (x0, y0, x1, y1)})
             if len(regions) == 4:
                 break
         return regions
 
-    def annotate_region_conflicts(self, observations: list[dict], original_boxes: Iterable[Any]) -> list[dict]:
-        """Confronta leituras na mesma célula sem corrigir ou escolher dígitos."""
-        boxes = list(original_boxes)
+    def annotate_region_conflicts(
+        self, observations: list[dict], original_boxes: Iterable[Any],
+        original_observations: Iterable[dict] = (),
+    ) -> list[dict]:
+        """Recupera evidência integral quando só o recorte identificou o rótulo."""
+        rows = list(self._visual_lines(original_boxes))
+        original_fields = [field for field in original_observations if field["source"] == "OCR_BOX"]
         for item in observations:
-            region = item.get("value_region")
-            if not region:
+            if item["kind"] == "holder" or not item.get("value_region"):
                 continue
-            alternatives = []
-            for box in boxes:
-                if self._get(box, "page_number") != item.get("page_number"):
+            if any(field["kind"] == item["kind"] and self._same_location(item, field)
+                   for field in original_fields):
+                continue
+            for page, row in rows:
+                if page != item.get("page_number"):
                     continue
-                text = str(self._get(box, "text", "") or "")
-                digits = self._NON_DIGITS.sub("", text)
-                if not 6 <= len(digits) <= 24 or re.search(r"[A-Za-z]", text):
+                fragments = []
+                for box in row:
+                    bounds = {key: self._number(self._get(box, key)) for key in self._LOCATION_KEYS}
+                    if None not in bounds.values() and self._same_location(
+                        item, {"page_number": page, "value_region": bounds,
+                               "page_rotation": self._get(box, "page_rotation", 0)}
+                    ):
+                        fragments.append((box, bounds))
+                if not fragments:
                     continue
-                x, y, width, height = (float(self._get(box, k)) for k in ("left", "top", "width", "height"))
-                overlap = (max(0, min(x+width, region["left"]+region["width"])-max(x, region["left"]))
-                           * max(0, min(y+height, region["top"]+region["height"])-max(y, region["top"])))
-                area = min(width*height, region["width"]*region["height"])
-                if area > 0 and overlap / area >= .5 and digits != item["value"]:
-                    alternatives.append({"value": digits, "raw_excerpt": text, "source": "OCR_BOX",
-                                         "confidence": self._get(box, "confidence"),
-                                         "left": x, "top": y, "width": width, "height": height})
-            if alternatives:
-                item.update(reading_conflict=True, alternative_readings=alternatives,
-                            review_reason="OCR integral e OCR localizado divergem na mesma célula; conferir original.")
+                raw = " ".join(str(self._get(box, "text", "")) for box, _ in fragments).strip()
+                token = raw.strip("\"'“”‘’ ")
+                digits = self._NON_DIGITS.sub("", token)
+                partial = self._is_partial(token)
+                if not partial and not (self._STACKED_DIGITS.fullmatch(token) and 6 <= len(digits) <= 24):
+                    continue
+                bounds = self._bounds([tuple(bounds.values()) for _, bounds in fragments])
+                confidence = [self._number(self._get(box, "confidence")) for box, _ in fragments]
+                reading = {"value": raw if partial else digits, "raw_excerpt": raw,
+                           "source": "OCR_BOX", "page_number": page, "coordinate_system": "ocr_pixels",
+                           "confidence": min(confidence) if None not in confidence else None,
+                           "value_region": bounds, "partial_reading": partial, **bounds}
+                key = "supporting_readings" if reading["value"] == item["value"] else "alternative_readings"
+                item.setdefault(key, []).append(reading)
+                if key == "alternative_readings" and not partial and not item.get("partial_reading"):
+                    item["reading_conflict"] = True
         return observations
+
+    @classmethod
+    def _same_location(cls, first: dict, second: dict) -> bool:
+        if not first.get("page_number") or first["page_number"] != second.get("page_number"):
+            return False
+        if first.get("page_rotation", 0) != second.get("page_rotation", 0):
+            return False
+        regions = []
+        for reading in (first, second):
+            bounds = reading.get("value_region")
+            if not isinstance(bounds, dict):
+                return False
+            coordinates = tuple(cls._number(bounds.get(key)) for key in cls._LOCATION_KEYS)
+            if None in coordinates:
+                return False
+            scale = 2 if reading.get("coordinate_system") == "pdf_points" else 1
+            regions.append(tuple(value * scale for value in coordinates))
+        (ax, ay, aw, ah), (bx, by, bw, bh) = regions
+        area = min(aw*ah, bw*bh)
+        overlap = max(0, min(ax+aw, bx+bw)-max(ax, bx)) * max(0, min(ay+ah, by+bh)-max(ay, by))
+        return area > 0 and overlap >= .5 * area
+
+    def reconcile(self, observations: Iterable[dict]) -> list[dict]:
+        """Classifica cada ocorrência e mantém a evidência de cada leitura."""
+        items = self._deduplicate(list(observations))
+        original = [dict(item) for item in items]
+        distinct: dict[str, set[str]] = defaultdict(set)
+        blocked = set()
+        ambiguous = set()
+        confirmed = {}
+        for index, item in enumerate(items):
+            peers = [other for i, other in enumerate(original) if i != index and other["kind"] == item["kind"]
+                     and self._same_location(item, other)]
+            alternatives = list(item.get("alternative_readings") or [])
+            support = list(item.get("supporting_readings") or [])
+            own_evidence = self._reading_evidence(item)
+            for peer in peers:
+                evidence = self._reading_evidence(peer)
+                for reading in [evidence, *(peer.get("alternative_readings") or [])]:
+                    target = support if reading["value"] == item["value"] else alternatives
+                    if reading != own_evidence and reading not in target:
+                        target.append(reading)
+            complete_values = {reading["value"] for reading in [item, *alternatives]
+                               if reading.get("value") and not reading.get("partial_reading")}
+            if (item.get("reading_conflict") or item.get("reading_status") == "AMBIGUOUS"
+                    or any(peer.get("reading_conflict") or peer.get("reading_status") == "AMBIGUOUS"
+                           for peer in peers)
+                    or len(complete_values) > 1):
+                item.update(reading_status="AMBIGUOUS", reading_conflict=True,
+                            review_reason="Leituras completas divergem no mesmo campo.")
+                ambiguous.add(item["kind"])
+            elif (item.get("reading_status") == "INCONCLUSIVE"
+                  or any(reading.get("partial_reading") for reading in [item, *alternatives])
+                  or not any(self._reliable_reading(reading) for reading in [item, *support])):
+                item.update(reading_status="INCONCLUSIVE",
+                            review_reason="Leitura parcial ou sem confiança suficiente.")
+            else:
+                item["reading_status"] = "CONFIRMED"
+                confirmed[item["kind"]] = item["value"]
+            item.update(alternative_readings=alternatives, supporting_readings=support)
+            if not item.get("partial_reading"):
+                distinct[item["kind"]].add(item["value"])
+            if (item["reading_status"] == "AMBIGUOUS"
+                    or (item["reading_status"] == "INCONCLUSIVE"
+                        and (alternatives or not item.get("page_number")))):
+                blocked.add(item["kind"])
+        for item in items:
+            kind = item["kind"]
+            if len(distinct[kind]) > 1 or kind in ambiguous:
+                item.update(selection_status="AMBIGUOUS", selected_value=None)
+            elif kind in blocked or kind not in confirmed:
+                item.update(selection_status="INCONCLUSIVE", selected_value=None)
+            else:
+                item.update(selection_status="CONFIRMED", selected_value=confirmed[kind])
+            item.pop("comparison_reason", None)
+            if len(distinct[kind]) > 1:
+                item["comparison_reason"] = "Cruzamento suspenso: há valores distintos para o campo no documento."
+            elif kind in blocked or item["reading_status"] != "CONFIRMED":
+                item["comparison_reason"] = "Cruzamento suspenso: há incerteza na leitura do campo."
+        return items
+
+    @staticmethod
+    def _reading_evidence(observation: dict) -> dict:
+        return {key: value for key, value in observation.items() if key not in {
+            "alternative_readings", "supporting_readings", "reading_status", "reading_conflict",
+            "review_reason", "comparison_reason", "selection_status", "selected_value",
+        }}
+
+    @classmethod
+    def _reliable_reading(cls, reading: dict) -> bool:
+        return reading.get("source") == "NATIVE_AGGREGATED" or cls._quality(reading) >= 80
+
+    def evidence_rows(self, observations: Iterable[dict]) -> list[dict]:
+        rows = []
+        for item in self.reconcile(x for x in observations if isinstance(x, dict)
+                                   and x.get("kind") in self.LABELS and x.get("value")):
+            for role, readings in (("Observada", [item]), ("Alternativa", item["alternative_readings"]),
+                                   ("Concordante", item["supporting_readings"])):
+                for reading in readings:
+                    bounds = reading.get("value_region") or reading
+                    coordinates = [bounds.get(key) for key in self._LOCATION_KEYS]
+                    location = ""
+                    if all(value is not None for value in coordinates):
+                        unit = "pt PDF" if reading.get("coordinate_system") == "pdf_points" else "px OCR (2x)"
+                        location = f"x={coordinates[0]}, y={coordinates[1]}, largura={coordinates[2]}, altura={coordinates[3]} ({unit})"
+                    configuration = reading.get("ocr_configuration") or {}
+                    provenance = ""
+                    if configuration:
+                        clips = [r["bounds_ocr_pixels"] for r in configuration.get("regions", [])
+                                 if r.get("bounds_ocr_pixels")]
+                        provenance = f"PSM {configuration.get('psm')}, escala {configuration.get('render_scale')}x"
+                        if clips:
+                            provenance += f", recorte em px OCR (2x): {clips}"
+                    rows.append({**reading, "kind": item["kind"],
+                                 "label": item.get("label") or self.LABELS[item["kind"]],
+                                 "role": role, "reading_status": item["reading_status"],
+                                 "selection_status": item["selection_status"],
+                                 "selected_value": item["selected_value"],
+                                 "selection_label": self.selection_label(item["selection_status"]),
+                                 "status_label": {"CONFIRMED": "Confirmada", "AMBIGUOUS": "Ambígua",
+                                                  "INCONCLUSIVE": "Inconclusiva"}[item["reading_status"]],
+                                 "related_value": item["value"], "location": location,
+                                 "provenance": provenance,
+                                 "page_number": reading.get("page_number", item.get("page_number")),
+                                 "comparison_reason": item.get("comparison_reason"),
+                                 "review_reason": item.get("review_reason")})
+        return rows
+
+    @staticmethod
+    def selection_label(status: str) -> str:
+        return {"CONFIRMED": "Confirmado", "AMBIGUOUS": "Ambíguo",
+                "INCONCLUSIVE": "Inconclusivo"}[status]
 
     # Fragmentos sem valor, exclusivamente para associar um cabeçalho a uma
     # célula imediatamente abaixo. Não inferir números sem rótulo.
@@ -298,14 +475,15 @@ class DocumentIdentifierService:
                     numeric = bool(self._STACKED_DIGITS.fullmatch(raw) and 6<=len(digits)<=24)
                     name = bool(self._STACKED_NAME.fullmatch(raw) and len(raw.split())>=2
                                 and not any(c.isdigit() for c in raw))
-                    if not numeric and not name:
+                    partial = self._is_partial(raw)
+                    if not numeric and not name and not partial:
                         continue
                     left = min(float(self._get(b,"left")) for b in segment)
                     right = max(float(self._get(b,"left"))+float(self._get(b,"width")) for b in segment)
                     top = min(float(self._get(b,"top")) for b in segment)
                     bottom = max(float(self._get(b,"top"))+float(self._get(b,"height")) for b in segment)
                     candidates.append({"row":row_index,"boxes":segment,"text":raw,
-                        "digits":digits,"numeric":numeric,"name":name,
+                        "digits":digits,"numeric":numeric,"name":name,"partial":partial,
                         "left":left,"right":right,"top":top,"bottom":bottom})
 
             # Atribuição exclusiva: cada candidato só pode sustentar um campo.
@@ -316,7 +494,7 @@ class DocumentIdentifierService:
                         continue
                     if label["kind"] == "holder" and not cand["name"]:
                         continue
-                    if label["kind"] != "holder" and not cand["numeric"]:
+                    if label["kind"] != "holder" and not (cand["numeric"] or cand["partial"]):
                         continue
                     vertical_gap = cand["top"]-label["bottom"]
                     if vertical_gap < 0 or vertical_gap > 54:
@@ -350,8 +528,10 @@ class DocumentIdentifierService:
                 confidence=min(confidence_values) if all(v is not None for v in confidence_values) else None
                 kind=label["kind"]
                 value=(re.sub(r"\s+"," ",cand["text"]).strip().upper()
-                       if kind=="holder" else cand["digits"])
+                       if kind=="holder" else cand["text"] if cand["partial"] else cand["digits"])
                 results.append({"kind":kind,"label":self.LABELS[kind],"value":value,
+                    "partial_reading": cand["partial"],
+                    "page_rotation": self._get(cand["boxes"][0], "page_rotation", 0),
                     "coordinate_system":"ocr_pixels",
                     "value_region":{"left":cand["left"], "top":cand["top"],
                                     "width":cand["right"]-cand["left"],
@@ -385,28 +565,27 @@ class DocumentIdentifierService:
             raw = analysis.get("document_identifiers") or []
             if not isinstance(raw, list):
                 continue
-            holders = {str(x.get("value")) for x in raw if isinstance(x,dict) and x.get("kind") == "holder"}
+            raw = self.reconcile(x for x in raw if isinstance(x, dict) and x.get("kind") in self.LABELS
+                                 and x.get("value"))
+            holders = {str(x["selected_value"]) for x in raw if x["kind"] == "holder"
+                       and x["selection_status"] == "CONFIRMED"}
             owner = next(iter(holders)) if len(holders) == 1 else None
-            documents[analysis_id] = {"filename": name, "holder": owner}
-            distinct: dict[str, set[str]] = defaultdict(set)
+            documents[analysis_id] = {
+                "filename": name, "holder": owner, "sha256": str(analysis.get("sha256") or ""),
+            }
             for obs in raw:
-                if isinstance(obs, dict) and obs.get("kind") in self.LABELS and obs.get("kind") != "holder":
-                    distinct[obs["kind"]].add(str(obs.get("value", "")))
-            for obs in raw:
-                if not isinstance(obs, dict):
+                if (obs["selection_status"] != "CONFIRMED" or obs["reading_status"] != "CONFIRMED"
+                        or obs["kind"] == "holder"):
                     continue
-                if obs.get("reading_conflict"):
-                    continue
-                kind = str(obs.get("kind") or "")
-                value = str(obs.get("value") or "")
-                if kind not in self.LABELS or kind == "holder" or len(distinct[kind]) != 1:
-                    continue  # valores conflitantes dentro do documento: não comparar
+                kind = obs["kind"]
+                value = str(obs["value"])
                 existing = by_kind[kind][value].get(analysis_id)
-                if existing is None or self._quality(obs) > self._quality(existing):
+                if existing is None or self._comparison_observation_key(obs) < self._comparison_observation_key(existing):
                     by_kind[kind][value][analysis_id] = obs
 
         results: list[dict[str, Any]] = []
-        for kind, groups in by_kind.items():
+        for kind in sorted(by_kind):
+            groups = dict(sorted(by_kind[kind].items()))
             for value, occurrence_by_doc in groups.items():
                 if len(occurrence_by_doc) < 2:
                     continue
@@ -463,10 +642,43 @@ class DocumentIdentifierService:
                         return results
         return results
 
-    def _scan_text(self, text: str) -> list[dict[str, str]]:
+    @classmethod
+    def _is_partial(cls, text: str) -> bool:
+        return (len(text) <= 36
+                and 3 <= len(cls._NON_DIGITS.sub("", text)) <= 24
+                and bool(re.search(r"[A-Za-z?*□�]", text))
+                and all(cls._NUMERIC_FRAGMENT.fullmatch(token) and cls._READABLE_OR_MASKED.search(token)
+                        for token in text.split()))
+
+    def _scan_text(self, text: str) -> list[dict]:
         extracted = []
         for kind, pattern in self._PATTERNS.items():
+            partial_spans = []
+            if kind != "holder":
+                header = self._HEADER_LABELS[kind]
+                for label in header.finditer(text):
+                    suffix = re.match(r"\s*(?:(?:n[º°o.]?|n[uú]mero|c[oó]digo)\s*)?[:#\-.]?\s*", text[label.end():], re.I)
+                    start = label.end() + suffix.end()
+                    end = start
+                    for token in re.finditer(r"\S+", text[start:start+37]):
+                        fragment = token.group().rstrip(",;:")
+                        if not (self._NUMERIC_FRAGMENT.fullmatch(fragment)
+                                and self._READABLE_OR_MASKED.search(fragment)):
+                            break
+                        end = start + token.start() + len(fragment)
+                        if fragment != token.group():
+                            break
+                    raw_partial = text[start:end]
+                    if self._is_partial(raw_partial):
+                        partial_spans.append((start, end))
+                        extracted.append({"kind": kind, "label": self.LABELS[kind],
+                            "value": raw_partial, "raw_excerpt": text[label.start():end][:120],
+                            "partial_reading": True, "_value_span": (start, end),
+                            "_field_span": (label.start(), end)})
             for match in pattern.finditer(text):
+                start, end = match.span("value")
+                if any(start < stop and begin < end for begin, stop in partial_spans):
+                    continue
                 raw = match.group("value").strip(" .-/")
                 if kind == "holder":
                     value = re.sub(r"\s+", " ", raw).strip().upper()
@@ -479,7 +691,8 @@ class DocumentIdentifierService:
                     if not (6 <= len(value) <= 24):
                         continue
                 extracted.append({"kind": kind, "label": self.LABELS[kind],
-                    "value": value, "raw_excerpt": match.group(0).strip()[:120]})
+                    "value": value, "raw_excerpt": match.group(0).strip()[:120],
+                    "_value_span": (start, end), "_field_span": match.span()})
         return extracted
 
     def _visual_lines(self, boxes: Iterable[Any]):
@@ -505,20 +718,26 @@ class DocumentIdentifierService:
                 yield page, sorted(line, key=lambda b: self._number(self._get(b,"left")) or 0)
 
     def _deduplicate(self, items: list[dict]) -> list[dict]:
-        # Ocorrências em páginas diferentes são mantidas; conteúdo agregado
-        # equivalente é descartado se já existe OCR localizado.
-        localized = {(x["kind"], x["value"]) for x in items if x.get("page_number")}
-        seen: dict[tuple[str,str,int|None], dict] = {}
+        seen = []
+        localized: dict[tuple[str, str], list[dict]] = defaultdict(list)
         for item in items:
-            base = item["kind"], item["value"]
-            if item.get("page_number") is None and base in localized:
+            if not item.get("page_number") or item in seen:
                 continue
-            key = (*base, item.get("page_number"))
-            if (key not in seen or self._quality(item) > self._quality(seen[key])
-                    or (self._quality(item) == self._quality(seen[key])
-                        and item.get("value_region") and not seen[key].get("value_region"))):
-                seen[key] = item
-        return list(seen.values())
+            copy = dict(item)
+            seen.append(copy)
+            localized[item["kind"], item["value"]].append(copy)
+        for item in items:
+            if item.get("page_number"):
+                continue
+            matches = localized[item["kind"], item["value"]]
+            if matches:
+                for match in matches:
+                    support = list(match.get("supporting_readings") or [])
+                    if item not in support:
+                        match["supporting_readings"] = [*support, dict(item)]
+            elif item not in seen:
+                seen.append(dict(item))
+        return seen
 
     @classmethod
     def _split_distant_boxes(cls, boxes: list[Any]) -> list[list[Any]]:
@@ -566,11 +785,31 @@ class DocumentIdentifierService:
 
     @staticmethod
     def _participants(occurrences: dict[str,dict], docs: dict) -> list[dict]:
+        def document_order(aid: str) -> tuple[str, str, str, str]:
+            document = docs[aid]
+            filename = document["filename"]
+            return filename.casefold(), filename, document["sha256"], aid
+
+        participant_ids = sorted(occurrences.keys() & docs.keys(), key=document_order)
         return [{"analysis_id": aid, "filename": docs[aid]["filename"],
                  "holder": docs[aid]["holder"], "page_number": obs.get("page_number"),
                  "source": obs.get("source"), "confidence": obs.get("confidence"),
                  "raw_excerpt": obs.get("raw_excerpt"), "value": obs.get("value")}
-                for aid, obs in sorted(occurrences.items()) if aid in docs]
+                for aid, obs in ((aid, occurrences[aid]) for aid in participant_ids)]
+
+    @classmethod
+    def _comparison_observation_key(cls, obs: dict) -> tuple:
+        # Uma observação por análise no comparativo. Em empate de qualidade,
+        # use os campos de proveniência, que também são exibidos no resultado.
+        page = cls._number(obs.get("page_number"))
+        return (
+            -cls._quality(obs),
+            page is None,
+            page if page is not None else 0,
+            str(obs.get("source") or ""),
+            repr(obs.get("raw_excerpt")),
+            repr(obs.get("confidence")),
+        )
 
     def _finding(self, kind: str, relation: str, value: str, other: str | None,
                  participants: list[dict]) -> dict:

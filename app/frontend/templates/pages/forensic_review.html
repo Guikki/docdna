@@ -1,0 +1,115 @@
+{% extends "base.html" %}
+
+{% block content %}
+<main class="investigation-page">
+    <section class="card">
+        <h1>Revisão de evidências financeiras</h1>
+        <p>{{ document.filename }}</p>
+        <p>SHA-256 · {{ document.sha256 or "Indisponível" }}</p>
+        <p>O histórico preserva as leituras automáticas. A identificação do revisor é declarada no formulário.</p>
+        <a href="/analyses/{{ analysis_id }}/forensic-report.pdf">Baixar relatório PDF</a>
+        <a href="/analyses/{{ analysis_id }}/evidence-graph">Consultar grafo JSON</a>
+        <a href="/analyses/{{ analysis_id }}/forensic-review/history">Consultar histórico auditável</a>
+        {% if finding %}
+        <h2>{{ finding.title }}</h2>
+        <p>{{ finding.description }}</p>
+        <p><code>{{ finding_reference }}</code></p>
+        {% endif %}
+    </section>
+    {% for node in comparisons %}
+    {% set comparison = node.data %}
+    <section class="card">
+        {% if node.type == "financial_comparison" %}
+        <h2>Comparação de valores · Página {{ comparison.page_number }}</h2>
+        <p>{{ comparison.message }}</p>
+        {% if node.inputs %}
+        <ul>
+            {% for observation in node.inputs %}
+            <li>{{ observation.source }} · R$ {{ observation.amount }} · {{ observation.provenance }}
+                {% if observation.get("confidence") is not none %} · OCR {{ observation.confidence }}/100{% endif %}
+            </li>
+            {% endfor %}
+        </ul>
+        {% endif %}
+        {% else %}
+        <h2>Confronto da linha {{ comparison.line_index }} · {{ comparison.status }}</h2>
+        <p>{{ comparison.message }}</p>
+        <p><strong>Linha impressa</strong> <code>{{ comparison.printed_numeric_line }}</code></p>
+        {% if comparison.detected_barcode %}
+        <p><strong>Código detectado</strong> <code>{{ comparison.detected_barcode }}</code></p>
+        {% endif %}
+        {% if comparison.evidence_details %}
+        {% set details = comparison.evidence_details %}
+        <dl>
+            <dt>Página</dt><dd>{{ details.page }}</dd>
+            <dt>Caixa da linha (OCR 2×)</dt><dd>{{ details.line_bounds_ocr }}</dd>
+            <dt>Caixa do ITF (pontos PDF)</dt><dd>{{ details.itf_bounds_pdf }}</dd>
+            <dt>Origem da linha</dt><dd>{{ details.line_source }}</dd>
+            <dt>Suporte à leitura</dt><dd>{{ details.reading_support }}</dd>
+            <dt>Regra aplicada</dt><dd>{{ details.technical_rule }}</dd>
+        </dl>
+        <a href="/analyses/{{ analysis_id }}/investigations/financial#{{ comparison.evidence_details.reference }}">Ver origem e localização</a>
+        {% endif %}
+        {% if node.crop_base %}
+        <figure>
+            <a href="{{ node.crop_base }}/overview"><img src="{{ node.crop_base }}/overview" alt="Página com linha impressa e ITF destacados" style="max-width:100%" loading="lazy"></a>
+            <figcaption>Contorno azul: linha impressa. Contorno laranja: ITF.</figcaption>
+        </figure>
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,20rem),1fr));gap:1rem">
+            <figure>
+                <a href="{{ node.crop_base }}/line"><img src="{{ node.crop_base }}/line" alt="Recorte da linha impressa" style="max-width:100%" loading="lazy"></a>
+                <figcaption>Linha impressa · Página {{ comparison.evidence_details.page }}</figcaption>
+            </figure>
+            <figure>
+                <a href="{{ node.crop_base }}/itf"><img src="{{ node.crop_base }}/itf" alt="Recorte do ITF localizado" style="max-width:100%" loading="lazy"></a>
+                <figcaption>ITF localizado · Página {{ comparison.evidence_details.page }}</figcaption>
+            </figure>
+        </div>
+        {% elif node.image_url %}
+        <figure>
+            <a href="{{ node.image_url }}"><img src="{{ node.image_url }}" alt="Página com a linha numérica destacada" style="max-width: 100%" loading="lazy"></a>
+            <figcaption>Página {{ comparison.evidence_details.page }} · Linha numérica destacada</figcaption>
+        </figure>
+        {% endif %}
+        {% endif %}
+        <form method="post">
+            <input type="hidden" name="target_id" value="{{ node.id }}">
+            <input type="hidden" name="target_sha256" value="{{ node.target_sha256 }}">
+            {% if finding_reference %}
+                <input type="hidden" name="finding_reference" value="{{ finding_reference }}">
+                <input type="hidden" name="finding_sha256" value="{{ finding_sha256 }}">
+            {% endif %}
+            <label>Revisor <input name="reviewer" required maxlength="120"></label>
+            <label>Decisão
+                <select name="decision" required>
+                    <option value="inconclusive">Inconclusivo</option>
+                    <option value="confirmed">Confirmar resultado observado</option>
+                    <option value="rejected">Rejeitar resultado observado</option>
+                </select>
+            </label>
+            <label>Justificativa <textarea name="reason" required maxlength="2000"></textarea></label>
+            <button type="submit">Registrar revisão</button>
+        </form>
+    </section>
+    {% else %}
+    <p>Nenhum confronto registrado nesta análise.</p>
+    {% endfor %}
+    <section class="card">
+        <h2>Histórico de revisão</h2>
+        {% for review in reviews %}
+        <article>
+            {% if review.record_verified is sameas false %}
+            <p>Registro de revisão com integridade divergente.</p>
+            {% else %}
+            <p>{{ review.recorded_at }} · {{ review.reviewer }} · {{ review.decision }}</p>
+            <p>{{ review.target_id }} · {{ review.reason }}</p>
+            {% if review.target_sha256 %}<p>SHA-256 do alvo · <code>{{ review.target_sha256 }}</code></p>{% endif %}
+            {% if review.finding_reference %}<p>Achado · <code>{{ review.finding_reference }}</code></p>{% endif %}
+            {% endif %}
+        </article>
+        {% else %}
+        <p>Nenhuma revisão registrada.</p>
+        {% endfor %}
+    </section>
+</main>
+{% endblock %}

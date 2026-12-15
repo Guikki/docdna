@@ -139,7 +139,7 @@ class PrintedNumericLineReader:
                   max(b.top + b.height for b in origin_boxes))
         grouped = defaultdict(list)
         for item in observations:
-            if item.get("reading_conflict"):
+            if item.get("reading_conflict") or item.get("reading_status", "CONFIRMED") != "CONFIRMED":
                 continue
             if (item.get("kind") not in {"account", "customer", "invoice", "automatic_debit"}
                     or type(item.get("page_number")) is not int

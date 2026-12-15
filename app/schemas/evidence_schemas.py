@@ -7,4 +7,5 @@ class EvidenceResponse(BaseModel):
     description: str
     severity: str
     detector: str
-    confidence: float
+    confidence: float | None
+    evidence_details: dict | None = None

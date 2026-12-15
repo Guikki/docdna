@@ -12,6 +12,7 @@ class NumericLineValidationStatus(str, Enum):
     VALID = "valid"
     INVALID = "invalid"
     INCONCLUSIVE = "inconclusive"
+    NOT_APPLICABLE = "not_applicable"
 
 
 @dataclass(frozen=True)
