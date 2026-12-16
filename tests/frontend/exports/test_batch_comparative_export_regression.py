@@ -88,8 +88,8 @@ def test_resumo_excel_identifica_maximo_mesmo_com_maioria_informativa(tmp_path, 
 
     workbook = load_workbook(result["file_path"], read_only=True)
     try:
-        summary = dict((row[0], row[1]) for row in workbook["00 - Resumo"].values)
-        severities = [row[3] for row in list(workbook["08 - Comparações"].values)[1:]]
+        summary = dict((row[0], row[1]) for row in workbook["07 - Resumo técnico"].values)
+        severities = [row[3] for row in list(workbook["15 - Comparações"].values)[1:]]
         assert severities.count("Informativo") == 2
         assert summary["Maior severidade comparativa"] == "Médio"
         assert "Severidade comparativa predominante" not in summary
@@ -265,7 +265,7 @@ def test_aba_documentos_exibe_contexto_comparativo_por_documento():
 
     assert (
             row["Referência comparativa"]
-            == "08 - Comparações"
+            == "15 - Comparações"
     )
 
 

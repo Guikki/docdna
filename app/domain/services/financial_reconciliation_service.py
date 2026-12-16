@@ -20,6 +20,8 @@ from enum import Enum
 from math import isfinite
 from typing import Iterable, Any
 
+from app.domain.rules import febraban, pix_br_code
+
 
 class FinancialReconciliationStatus(str, Enum):
     INCONCLUSIVE = "INCONCLUSIVE"
@@ -545,25 +547,11 @@ class FinancialReconciliationService:
 
     @staticmethod
     def _modulo_10(content: str) -> int:
-        total, multiplier = 0, 2
-        for char in reversed(content):
-            value = int(char) * multiplier
-            total += value // 10 + value % 10
-            multiplier = 1 if multiplier == 2 else 2
-        return (10 - total % 10) % 10
+        return febraban.modulo_10(content)
 
     @staticmethod
     def _modulo_11_collection(content: str) -> int:
-        total, multiplier = 0, 2
-        for char in reversed(content):
-            total += int(char) * multiplier
-            multiplier = 2 if multiplier == 9 else multiplier + 1
-        remainder = total % 11
-        if remainder in (0, 1):
-            return 0
-        if remainder == 10:
-            return 1
-        return 11 - remainder
+        return febraban.modulo_11_collection(content)
 
     @classmethod
     def _read_pix_payload(cls, content: str) -> tuple[Decimal | None, str | None]:
@@ -616,35 +604,11 @@ class FinancialReconciliationService:
 
     @staticmethod
     def _parse_tlv(payload: bytes) -> dict[str, bytes] | None:
-        fields: dict[str, bytes] = {}
-        position = 0
-        while position < len(payload):
-            if position + 4 > len(payload):
-                return None
-            header = payload[position:position + 4]
-            if not all(48 <= x <= 57 for x in header):
-                return None
-            tag = header[:2].decode("ascii")
-            length = int(header[2:].decode("ascii"))
-            position += 4
-            if length > len(payload) - position or tag in fields:
-                return None
-            fields[tag] = payload[position:position + length]
-            position += length
-        return fields
+        return pix_br_code.parse_tlv(payload)
 
     @staticmethod
     def _crc16_ccitt(data: bytes) -> int:
-        crc = 0xFFFF
-        for byte in data:
-            crc ^= byte << 8
-            for _ in range(8):
-                crc = (
-                    ((crc << 1) ^ 0x1021) & 0xFFFF
-                    if crc & 0x8000 else
-                    (crc << 1) & 0xFFFF
-                )
-        return crc
+        return pix_br_code.crc16_ccitt(data)
 
     @staticmethod
     def _parse_br_money(value: str) -> Decimal | None:

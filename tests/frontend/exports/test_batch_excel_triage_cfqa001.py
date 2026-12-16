@@ -60,8 +60,10 @@ def test_contextual_invalidity_is_visible_without_changing_strict_validation_cou
     assert record["inconclusive_count"] == 1
     assert record["triage_priority"] == 1
     assert record["analytical_status_label"] == "Sem apontamentos"
-    assert "não equivale ao status INVALID" in record["reasons"]
-    assert "03 - Evidências" in record["reasons"]
+    # Etapa 1: o achado aplica a mesma regra do validador (fonte única).
+    assert "mesma regra FEBRABAN do validador" in record["reasons"]
+    assert "validação isolada permanece inconclusiva" in record["reasons"]
+    assert "10 - Evidências" in record["reasons"]
     assert by_id[str(other.analysis_id)]["contextual_invalid_count"] == 0
 
 
@@ -248,3 +250,19 @@ def test_documentos_exibe_estado_sem_promover_alternativa_ocr_a_selecao():
     assert sheet.cell(2, 35).value == "0001122334"
     assert sheet.cell(2, 37).value == "Inconclusivo"
     assert sheet.cell(2, 38).value == "Ambíguo"
+
+
+def test_printed_amount_finding_replaces_pending_link_wording():
+    document = _document("valores.pdf")
+    view = _view(document)
+    view["printed_amount_findings"] = [{
+        "analysis_id": str(document.analysis_id),
+        "code": "PRINTED_AMOUNT_DIVERGES_FROM_ENCODED",
+    }]
+    records = BatchExcelExportService()._build_triage_records(
+        batch=SimpleNamespace(documents=[document]), export_view=view, comparative_evidences=[],
+        financial_reconciliations=[{"analysis_id": str(document.analysis_id), "status": "REVIEW_REQUIRED"}],
+    )
+    reasons = records[0]["reasons"]
+    assert "Total impresso diverge dos valores codificados" in reasons
+    assert "ainda não confirmado" not in reasons

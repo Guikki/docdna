@@ -1,5 +1,6 @@
 from dataclasses import replace
 from hashlib import sha256
+from io import BytesIO
 import json
 import sqlite3
 import subprocess
@@ -18,11 +19,44 @@ from app.domain.models.batch import BatchStatus
 from app.domain.services.forensic_evidence_graph import build_review_snapshot
 from app.infrastructure.repositories.analysis_memory_repository import AnalysisMemoryRepository
 from app.infrastructure.repositories.batch_memory_repository import BatchMemoryRepository
-from app.infrastructure.repositories.forensic_archive_repository import ForensicArchiveRepository
+from app.infrastructure.repositories.forensic_archive_repository import ForensicArchiveError, ForensicArchiveRepository
 from app.infrastructure.repositories.forensic_review_repository import ForensicReviewRepository, snapshot_digest
 from scripts.benchmark_forensic import _fixture, run_benchmark
+from scripts import docdna_runtime_gate
 from scripts.evaluate_forensic_quality import evaluate
 from scripts.verify_forensic_upload import verify
+
+
+@pytest.fixture
+def reviewer_token(monkeypatch):
+    token = "fixture-review-credential"
+    monkeypatch.setenv("DOCDNA_REVIEWER_TOKEN_HASHES", json.dumps({
+        name: sha256(token.encode()).hexdigest() for name in ("Revisor de teste", "Teste local")
+    }))
+    return token
+
+
+def test_runtime_reports_disk_drift_without_relabeling_the_running_backend(tmp_path, monkeypatch):
+    client = TestClient(web.app)
+    original = client.get("/runtime-version").json()
+    assert original["disk_source_matches"] is True
+    source = tmp_path / "app" / "example.py"
+    source.parent.mkdir()
+    source.write_text("VALUE = 2", encoding="utf-8")
+    monkeypatch.setattr(web, "SOURCE_ROOT", tmp_path)
+    drift = client.get("/runtime-version").json()
+    assert drift == {**original, "disk_source_matches": False}
+
+
+def test_runtime_gate_requires_the_local_manifest_and_clean_disk(monkeypatch):
+    identity = web.analysis_runtime_identity()
+    observed = {**identity, "process_id": 42, "disk_source_matches": True}
+    monkeypatch.setattr(docdna_runtime_gate, "urlopen", lambda url, timeout: BytesIO(json.dumps(observed).encode()))
+    assert docdna_runtime_gate.verify("http://127.0.0.1:8000")["verified"]
+    observed["backend_source_sha256"] = "0" * 64
+    assert not docdna_runtime_gate.verify("http://127.0.0.1:8000")["verified"]
+    observed.update(identity, disk_source_matches=False)
+    assert not docdna_runtime_gate.verify("http://127.0.0.1:8000")["verified"]
 
 
 def _analysis(case="linked_caption"):
@@ -49,7 +83,8 @@ def test_duplicate_sources_at_same_position_do_not_hide_other_observations():
     duplicated = replace(comparison, line_index=2)
     elsewhere = replace(comparison, line_index=3, evidence_details={**comparison.evidence_details, "page": 2})
     results = detector.analyze(context, comparisons=[comparison, duplicated, elsewhere])
-    observed = [item for item in results if item.code == "BARCODE_LINE_OBSERVED_MISMATCH"]
+    # A caixa vinculada é promovida a divergência confirmada (Etapa 1); a deduplicação vale igual.
+    observed = [item for item in results if item.code == "BARCODE_LINE_MISMATCH"]
     assert [item.evidence_details["page"] for item in observed] == [1, 2]
 
 
@@ -60,7 +95,7 @@ def test_real_upload_to_archived_review_without_injected_findings():
     assert result["archived_review_verified"]
 
 
-def test_http_review_keeps_automatic_decision_and_snapshots(tmp_path, monkeypatch):
+def test_http_review_keeps_automatic_decision_and_snapshots(tmp_path, monkeypatch, reviewer_token):
     analysis = _analysis()
     aid = analysis["id"]
     analysis["financial_reconciliation"] = {
@@ -87,10 +122,10 @@ def test_http_review_keeps_automatic_decision_and_snapshots(tmp_path, monkeypatc
     graph = client.get(prefix + "/evidence-graph").json()
     nodes = {node["type"]: node for node in graph["nodes"]}
     comparison = nodes["line_barcode_comparison"]
-    assert nodes["normative_validation"]["data"]["status"] == "inconclusive"
-    assert comparison["data"]["status"] == "observed_mismatch"
+    assert nodes["normative_validation"]["data"]["status"] == "invalid"
+    assert comparison["data"]["status"] == "mismatch"
     [finding] = [node for node in graph["nodes"]
-                 if node["type"] == "finding" and node["data"]["code"] == "BARCODE_LINE_OBSERVED_MISMATCH"]
+                 if node["type"] == "finding" and node["data"]["code"] == "BARCODE_LINE_MISMATCH"]
     assert {"from": finding["id"], "to": comparison["id"], "type": "derived_from"} in graph["edges"]
     page = client.get(prefix + "/forensic-review")
     assert page.status_code == 200 and comparison["data"]["evidence_details"]["reference"] in page.text
@@ -105,9 +140,12 @@ def test_http_review_keeps_automatic_decision_and_snapshots(tmp_path, monkeypatc
     url = prefix + "/forensic-review"
     original = build_review_snapshot(graph, comparison["id"])
     data = {"target_id": comparison["id"], "target_sha256": snapshot_digest(original),
-            "reviewer": "Revisor de teste",
+            "reviewer": "Revisor de teste", "review_token": reviewer_token,
             "decision": "inconclusive", "reason": "Glifo ambíguo."}
     assert client.post(url, data={**data, "target_id": nodes["document"]["id"]}).status_code == 404
+    assert client.post(url, data={**data, "review_token": ""}).status_code == 403
+    assert client.post(url, data={**data, "review_token": "other-token"}).status_code == 403
+    assert client.post(url, data={**data, "reviewer": "Outro revisor"}).status_code == 403
     assert client.post(url, data={**data, "reason": "   "}).status_code == 422
     assert client.post(url, data={**data, "decision": "fraud"}).status_code == 422
     assert client.post(url, data={**data, "target_sha256": "0" * 64}).status_code == 409
@@ -122,8 +160,8 @@ def test_http_review_keeps_automatic_decision_and_snapshots(tmp_path, monkeypatc
     assert response.status_code == 200 and response.headers["content-type"] == "application/pdf"
     with pymupdf.open(stream=response.content) as pdf:
         report_text = "".join(page.get_text() for page in pdf)
-    assert "Normativa: inconclusive" in report_text
-    assert "Confronto: observed_mismatch" in report_text
+    assert "Normativa: invalid" in report_text
+    assert "Confronto: mismatch" in report_text
     assert "Glifo ambíguo." in report_text
     assert "Observações registradas: 1, 2" in report_text
     assert "Reconciliação: CONSISTENT" in report_text
@@ -182,7 +220,9 @@ def test_review_shows_two_crops_from_verified_original(tmp_path, monkeypatch):
     assert client.get(url + "/crops/1/itf").status_code == 409
 
 
-def test_archive_restores_batch_graph_review_crops_and_report_after_memory_is_lost(tmp_path, monkeypatch):
+def test_archive_restores_batch_graph_review_crops_and_report_after_memory_is_lost(
+    tmp_path, monkeypatch, reviewer_token,
+):
     monkeypatch.setattr(web.settings, "DATABASE_DIR", tmp_path)
     monkeypatch.setattr(AnalysisMemoryRepository, "_analyses", {})
     monkeypatch.setattr(BatchMemoryRepository, "_batches", {})
@@ -231,13 +271,22 @@ def test_archive_restores_batch_graph_review_crops_and_report_after_memory_is_lo
     )
     assert f'{url}?finding=' in rendered and "Examinar achado e destaques" in rendered
     data = {"target_id": target["id"], "target_sha256": snapshot_digest(build_review_snapshot(graph, target["id"])),
-            "reviewer": "Teste local", "decision": "inconclusive", "reason": "Revisão preservada.",
+            "reviewer": "Teste local", "review_token": reviewer_token,
+            "decision": "inconclusive", "reason": "Revisão preservada.",
             "finding_reference": reference, "finding_sha256": snapshot_digest(finding)}
     assert client.post(url, data={**data, "finding_reference": "bad-reference"}).status_code == 404
     assert client.post(url, data={**data, "finding_sha256": "0" * 64}).status_code == 409
     assert client.post(url, data=data, follow_redirects=True).status_code == 200
     assert before["missing_analysis_ids"] == [str(missing_id)]
     assert sum(node["type"] == "shared_itf" for node in before["nodes"]) == 1
+
+    analyses.get_by_id(ids[0])["evidences"].clear()
+    batches.get_by_id(batch_id).documents.clear()
+    assert client.get(endpoint + "/evidence-graph").json() == graph
+    assert client.get(batch_url).json() == before
+    assert client.get(url, params={"finding": reference}).status_code == 200
+    [live_record] = client.get(endpoint + "/forensic-review/history").json()["reviews"]
+    assert live_record["matches_current_evidence"]
 
     monkeypatch.setattr(AnalysisMemoryRepository, "_analyses", {})
     monkeypatch.setattr(BatchMemoryRepository, "_batches", {})
@@ -257,6 +306,13 @@ def test_archive_restores_batch_graph_review_crops_and_report_after_memory_is_lo
         report = "".join(page.get_text() for page in pdf)
     assert "Revisão preservada." in report and snapshot_digest(graph) in report
     assert "Achado revisado:" in report and snapshot_digest(finding) in report
+    source = tmp_path / "synthetic-0.pdf"
+    original = source.read_bytes()
+    source.write_bytes(original + b"changed")
+    with pymupdf.open(stream=client.get(endpoint + "/forensic-report.pdf").content) as pdf:
+        assert not pdf[-1].get_images()
+        assert "fonte não verificável" in pdf[-1].get_text()
+    source.write_bytes(original)
     subprocess.run([
         sys.executable, "-c", """
 from pathlib import Path
@@ -271,6 +327,7 @@ assert client.get(sys.argv[2] + '/forensic-report.pdf').status_code == 200
 [review] = client.get(sys.argv[2] + '/forensic-review/history').json()['reviews']
 assert review['snapshot_verified'] and review['matches_current_evidence']
 assert review['finding_snapshot_verified'] and review['record_verified']
+assert review['authorization'] == 'reviewer_token'
 assert client.get(sys.argv[3]).status_code == 200
 """, str(tmp_path), endpoint, batch_url,
     ], check=True, timeout=20)
@@ -278,6 +335,14 @@ assert client.get(sys.argv[3]).status_code == 200
         [serialized] = db.execute("SELECT payload FROM reviews").fetchone()
         changed = json.loads(serialized)
         changed["reason"] = "Justificativa adulterada."
+        for statement in (
+            "UPDATE reviews SET payload = '{}'",
+            "DELETE FROM reviews",
+            "INSERT OR REPLACE INTO reviews SELECT * FROM reviews",
+        ):
+            with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+                db.execute(statement)
+        db.execute("DROP TRIGGER reviews_no_update")
         db.execute("UPDATE reviews SET payload = ?", (json.dumps(changed),))
     [record] = client.get(endpoint + "/forensic-review/history").json()["reviews"]
     assert record["snapshot_verified"] and record["record_verified"] is False
@@ -285,8 +350,13 @@ assert client.get(sys.argv[3]).status_code == 200
     with pymupdf.open(stream=response.content) as pdf:
         report = "".join(page.get_text() for page in pdf)
     assert "integridade divergente" in report and "Justificativa adulterada." not in report
-    with sqlite3.connect(ForensicArchiveRepository().path) as db:
+    archive = ForensicArchiveRepository()
+    original_snapshot = archive.load("analysis", ids[0])
+    with sqlite3.connect(archive.path) as db:
         db.execute("UPDATE forensic_archive SET payload = ? WHERE id = ?", ("{}", str(ids[0])))
+    with pytest.raises(ForensicArchiveError):
+        archive.save("analysis", ids[0], original_snapshot)
+    analyses._analyses[ids[0]] = {**_analysis(), "id": ids[0]}
     assert client.get(endpoint + "/evidence-graph").status_code == 409
 
 

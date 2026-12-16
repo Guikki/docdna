@@ -188,6 +188,7 @@ def test_execute_should_expose_performance_report(
         "barcode_numeric_line_compare",
         "barcode_numeric_line_evidence",
         "financial_reconciliation",
+        "invoice_fields",
         "qr_structural_inspection",
         "qr_visual_concealment_correlation",
         "prompt_injection_analysis",

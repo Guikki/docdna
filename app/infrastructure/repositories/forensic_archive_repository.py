@@ -32,10 +32,12 @@ class ForensicArchiveRepository:
                 "INSERT OR IGNORE INTO forensic_archive (kind, id, payload, digest) VALUES (?, ?, ?, ?)",
                 (kind, str(identifier), json.dumps(payload, ensure_ascii=False), digest),
             )
-            [stored_digest] = db.execute(
-                "SELECT digest FROM forensic_archive WHERE kind = ? AND id = ?", (kind, str(identifier)),
+            stored = db.execute(
+                "SELECT payload, digest FROM forensic_archive WHERE kind = ? AND id = ?",
+                (kind, str(identifier)),
             ).fetchone()
-            if stored_digest != digest:
+            self._verified_payload(stored, kind, identifier)
+            if stored[1] != digest:
                 raise ForensicArchiveError("O identificador já possui um snapshot diferente.")
 
     def load(self, kind, identifier):
@@ -53,6 +55,10 @@ class ForensicArchiveRepository:
             ).fetchone()
         if row is None:
             return None
+        return self._verified_payload(row, kind, identifier)["data"]
+
+    @staticmethod
+    def _verified_payload(row, kind, identifier):
         try:
             payload = json.loads(row[0])
         except ValueError as error:
@@ -63,4 +69,4 @@ class ForensicArchiveRepository:
             or payload.get("id") != str(identifier) or "data" not in payload
         ):
             raise ForensicArchiveError("Snapshot forense inválido ou incompatível.")
-        return payload["data"]
+        return payload

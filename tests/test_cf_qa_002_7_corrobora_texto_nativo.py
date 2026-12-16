@@ -23,12 +23,14 @@ INVALID_CODE = "PAYMENT_LINE_INVALID_STRUCTURE"
 
 @pytest.mark.parametrize("prefix", ["5", "7"])
 @pytest.mark.parametrize(("native_case", "expected"), [
-    ("aligned", BarcodeLineComparisonStatus.OBSERVED_MISMATCH),
+    # Leitura integral corroborada + ITF íntegro + distância ≥ 1: divergência
+    # confirmada pelo critério da Etapa 1 (DIAGNOSTICO S3).
+    ("aligned", BarcodeLineComparisonStatus.MISMATCH),
     ("different_digit", BarcodeLineComparisonStatus.INCONCLUSIVE),
     ("different_row", BarcodeLineComparisonStatus.INCONCLUSIVE),
     ("missing_native_block", BarcodeLineComparisonStatus.INCONCLUSIVE),
     ("misaligned_native_block", BarcodeLineComparisonStatus.INCONCLUSIVE),
-    ("remote_duplicate", BarcodeLineComparisonStatus.OBSERVED_MISMATCH),
+    ("remote_duplicate", BarcodeLineComparisonStatus.MISMATCH),
     ("missing", BarcodeLineComparisonStatus.INCONCLUSIVE),
     ("adjacent_itf", BarcodeLineComparisonStatus.INCONCLUSIVE),
 ])
@@ -68,8 +70,9 @@ def test_literal_caption_with_weak_ocr_requires_native_confirmation_of_each_bloc
         context.barcodes.append(context.barcodes[0])
     [result] = BarcodeNumericLineDetector().compare(context)
     assert result.status is expected
-    if expected is BarcodeLineComparisonStatus.OBSERVED_MISMATCH:
+    if expected is BarcodeLineComparisonStatus.MISMATCH:
         assert result.converted_barcode is None
+        assert result.evidence_details["positional_distance"] >= 1
         assert context.numeric_line_validations[0].status is NumericLineValidationStatus.INCONCLUSIVE
         assert "texto nativo" in result.provenance
 

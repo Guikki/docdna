@@ -17,8 +17,10 @@ from app.domain.models.barcode_line_comparison import (
 from app.domain.models.numeric_line_validation import (
     NumericLineType,
     NumericLineValidationStatus,
+    NumericLineViolation,
 )
 from app.domain.readers.ocr_reader import OcrReader
+from app.domain.rules import febraban
 from app.domain.rules.numeric_line_converter import NumericLineConverter
 from app.domain.rules.numeric_line_validator import NumericLineValidator
 from app.domain.services.native_numeric_line_corrobator import (
@@ -45,6 +47,14 @@ class BarcodeNumericLineDetector(BaseDetector):
         r"de\s+pagamento)\b|\bcodigo\s+digitavel\b"
     )
 
+    # Violações de cabeçalho: a linha não se declara arrecadação, então o
+    # vínculo com o ITF exige a segmentação impressa em quatro blocos.
+    _HEADER_VIOLATIONS = frozenset({
+        NumericLineViolation.FIRST_DIGIT_NOT_8.value,
+        NumericLineViolation.SEGMENT_INVALID.value,
+        NumericLineViolation.VALUE_ID_INVALID.value,
+    })
+
     _ITF_FORMATS = frozenset({
         "ITF",
         "INTERLEAVED2OF5",
@@ -65,6 +75,9 @@ class BarcodeNumericLineDetector(BaseDetector):
             trusted = self._unique_trusted_location(context, validation) if validation else None
             ambiguous = trusted is not None and self._has_conflicting_reading(context, validation, trusted)
             supported = False
+            four_block_itf = (
+                not ambiguous and self._four_blocks_with_single_itf(context, line, observed_location)
+            )
             if trusted is not None and not ambiguous:
                 supported = (
                     validation.status == NumericLineValidationStatus.VALID
@@ -73,6 +86,7 @@ class BarcodeNumericLineDetector(BaseDetector):
                         context=context, location=trusted, validation=validation,
                     ) is not None
                 )
+            supported = supported or four_block_itf
             result.append(replace(
                 line,
                 contextual_kind=("ambiguous_numeric_sequence" if ambiguous else
@@ -81,6 +95,8 @@ class BarcodeNumericLineDetector(BaseDetector):
                     "reason": ("Há leituras divergentes sobrepostas na região."
                                if ambiguous else
                                "Formato/contexto de pagamento e localização confiável; vínculo não confirmado."
+                               if supported and trusted is not None else
+                               "Quatro blocos de 12 dígitos impressos na página de um único ITF de 44 dígitos."
                                if supported else "Suporte contextual ou confiança insuficientes; observação inconclusiva."),
                     "page_number": getattr(observed_location, "page_number", None),
                     "confidence_ocr_percent": getattr(observed_location, "confidence", None),
@@ -92,6 +108,16 @@ class BarcodeNumericLineDetector(BaseDetector):
                 },
             ))
         return result
+
+    def _four_blocks_with_single_itf(self, context, line, location) -> bool:
+        """48 dígitos impressos em 4 blocos de 12 e um único ITF de 44 dígitos na página."""
+        if location is None or getattr(location, "located", None) is not True:
+            return False
+        raw = getattr(line, "raw_content", "")
+        if not febraban.has_four_block_shape(raw) or self._normalize_digits(raw) != line.normalized_content:
+            return False
+        page = getattr(location, "page_number", None)
+        return len({b.content for b in self._payment_barcodes_on_page(context=context, page_number=page)}) == 1
 
     def analyze(
         self, context: AnalysisContext, *, comparisons: list[BarcodeLineComparison] | None = None,
@@ -118,6 +144,11 @@ class BarcodeNumericLineDetector(BaseDetector):
                 )
 
             elif comparison.status == BarcodeLineComparisonStatus.MISMATCH:
+                key = visual_observation_key(comparison)
+                if key is not None:
+                    if key in seen_observations:
+                        continue
+                    seen_observations.add(key)
                 evidences.append(
                     Evidence(
                         code="BARCODE_LINE_MISMATCH",
@@ -125,10 +156,11 @@ class BarcodeNumericLineDetector(BaseDetector):
                             "Divergência entre código de barras "
                             "e linha digitável"
                         ),
-                        description=comparison.message,
+                        description=self._traceable_description(comparison),
                         severity=EvidenceSeverity.HIGH,
                         detector=self.__class__.__name__,
                         confidence=1.0,
+                        evidence_details=comparison.evidence_details,
                     )
                 )
 
@@ -141,11 +173,7 @@ class BarcodeNumericLineDetector(BaseDetector):
                 evidences.append(Evidence(
                     code="BARCODE_LINE_OBSERVED_MISMATCH",
                     title="Incompatibilidade observada entre linha impressa e ITF",
-                    description=(
-                        f"{comparison.message} Linha impressa: {comparison.printed_numeric_line}. "
-                        f"ITF: {comparison.detected_barcode}. {comparison.provenance or ''} "
-                        f"{(comparison.evidence_details or {}).get('reference', '')}"
-                    ).strip(),
+                    description=self._traceable_description(comparison),
                     severity=EvidenceSeverity.INFO,
                     detector=self.__class__.__name__,
                     confidence=None,
@@ -155,6 +183,16 @@ class BarcodeNumericLineDetector(BaseDetector):
         # Linhas com estrutura inválida possuem um achado próprio.
         evidences.extend(self._contextual_invalid_line_evidences(context))
         return evidences
+
+    @staticmethod
+    def _traceable_description(comparison) -> str:
+        if not comparison.evidence_details:
+            return comparison.message
+        return (
+            f"{comparison.message} Linha impressa: {comparison.printed_numeric_line}. "
+            f"ITF: {comparison.detected_barcode}. {comparison.provenance or ''} "
+            f"{comparison.evidence_details.get('reference', '')}"
+        ).strip()
 
     def compare(
         self,
@@ -340,9 +378,15 @@ class BarcodeNumericLineDetector(BaseDetector):
     def _is_literal_caption(validation) -> bool:
         content = validation.normalized_content
         return (
-            validation.status == NumericLineValidationStatus.INCONCLUSIVE
-            and validation.line_type == NumericLineType.UNKNOWN
+            validation.status != NumericLineValidationStatus.VALID
+            and validation.line_type in (NumericLineType.UNKNOWN, NumericLineType.COLLECTION)
             and len(content) == 48 and not content.startswith("8")
+        )
+
+    def _header_unrecognized(self, validation) -> bool:
+        return (
+            validation.status == NumericLineValidationStatus.INCONCLUSIVE
+            or bool(self._HEADER_VIOLATIONS & set(getattr(validation, "violations", ()) or ()))
         )
 
     def _compare_linked_collection(self, context, validation, location):
@@ -356,7 +400,7 @@ class BarcodeNumericLineDetector(BaseDetector):
         ):
             return None
         has_label = self._nearby_payment_label_confidence(context=context, location=location) is not None
-        if not has_label or validation.status == NumericLineValidationStatus.INCONCLUSIVE:
+        if not has_label or self._header_unrecognized(validation):
             # Sem rótulo ou regra de DV, a segmentação impressa fornece a
             # evidência do arranjo em quatro blocos de arrecadação.
             line = self._printed_line(context, validation.line_index)
@@ -401,8 +445,13 @@ class BarcodeNumericLineDetector(BaseDetector):
             if caption_support is None:
                 return None
         normative = validation.status == NumericLineValidationStatus.VALID
+        distance = febraban.positional_distance(content, barcode.content)
+        # Critério aprovado (DIAGNOSTICO S3): ITF com DV geral íntegro, linha lida
+        # integralmente com suporte confiável, associação única e distância ≥ 1.
+        # A validade da linha impressa não entra: inválida e diferente é o caso mais forte.
+        confirmed = normative or (distance is not None and distance >= 1)
         rule = "Arrecadação 48 × 44: DV geral do ITF e reconstrução dos quatro blocos com DVs"
-        if validation.status == NumericLineValidationStatus.INCONCLUSIVE:
+        if self._header_unrecognized(validation):
             rule += ". Confronto observacional por segmentação impressa em quatro blocos"
         association = (
             "Vínculo visual por rótulo de pagamento e alinhamento com o único ITF de 44 dígitos"
@@ -425,12 +474,13 @@ class BarcodeNumericLineDetector(BaseDetector):
             printed_numeric_line=validation.normalized_content,
             converted_barcode=NumericLineConverter().convert_to_barcode(validation),
             detected_barcode=barcode.content,
-            status=(BarcodeLineComparisonStatus.MISMATCH if normative
+            status=(BarcodeLineComparisonStatus.MISMATCH if confirmed
                     else BarcodeLineComparisonStatus.OBSERVED_MISMATCH),
             message=(
                 f"Linha localizada no conjunto visual de pagamento difere dos blocos derivados "
-                f"do ITF (página {location.page_number}). Linha derivada: {reconstructed}. "
-                f"{validation.message}"
+                f"do ITF (página {location.page_number})"
+                + (f" em {distance} de 44 posições" if distance else "")
+                + f". Linha derivada: {reconstructed}. {validation.message}"
             ),
             **self._comparison_evidence(
                 context, validation, location, barcode,
@@ -643,8 +693,38 @@ class BarcodeNumericLineDetector(BaseDetector):
                 "reading_support": support,
                 "technical_rule": rule,
                 "normative_status": validation.status.value,
+                **self._derivation_details(context, validation, barcode),
             },
         }
+
+    def _derivation_details(self, context, validation, barcode) -> dict:
+        """Distância posicional e linha derivada do ITF (arrecadação 48 × 44)."""
+        content = validation.normalized_content
+        derived = febraban.derive_line(str(getattr(barcode, "content", "") or ""))
+        if derived is None or len(content) != 48:
+            return {}
+        line_data = febraban.line_barcode_data(content)
+        return {
+            "positional_distance": febraban.positional_distance(content, barcode.content),
+            "differing_positions": [
+                index + 1 for index, (a, b) in enumerate(zip(line_data, barcode.content)) if a != b
+            ],
+            "derived_line": derived,
+            "derived_line_found_in_document": self._digits_in_document(context, derived),
+            "line_violations": list(getattr(validation, "violations", ()) or ()),
+            "check_digits_by_module": dict(getattr(validation, "check_digits_by_module", {}) or {}),
+        }
+
+    def _digits_in_document(self, context, digits: str) -> bool:
+        """A sequência aparece em alguma leitura (linhas, texto nativo ou OCR)?"""
+        if any(getattr(line, "normalized_content", None) == digits
+               for line in getattr(context, "printed_numeric_lines", None) or ()):
+            return True
+        for source in (getattr(context, "native_text", None), getattr(context, "ocr", None)):
+            text = getattr(source, "content", "") or ""
+            if digits in self._normalize_digits(text):
+                return True
+        return False
 
     def _printed_line(self, context, line_index):
         return next((item for item in getattr(context, "printed_numeric_lines", [])
@@ -741,8 +821,7 @@ class BarcodeNumericLineDetector(BaseDetector):
                    and getattr(line, "contextual_kind", None) == "concatenated_fields"
                    for line in getattr(context, "printed_numeric_lines", []) or []):
                 continue
-            reason = self._structural_invalidity_reason(validation)
-            if reason is None:
+            if not self._may_be_invalid_payment_line(validation):
                 continue
 
             location = self._unique_trusted_location(context, validation)
@@ -765,6 +844,11 @@ class BarcodeNumericLineDetector(BaseDetector):
                 )
                 context_method = "proximidade espacial com codigo ITF"
             if label_confidence is None:
+                continue
+            # O contexto estabeleceu linha de pagamento: a regra FEBRABAN decide.
+            validation = self._validation_in_payment_context(context, validation)
+            reason = self._invalidity_reason(validation)
+            if reason is None:
                 continue
 
             page = location.page_number
@@ -804,42 +888,34 @@ class BarcodeNumericLineDetector(BaseDetector):
             )
         return evidences
 
-    def _structural_invalidity_reason(self, validation) -> str | None:
+    @staticmethod
+    def _may_be_invalid_payment_line(validation) -> bool:
         content = str(getattr(validation, "normalized_content", "") or "")
-        # Apenas dígitos ASCII exatos. Uma aproximação do OCR não autoriza
-        # afirmar invalidez sem informação estrutural suficiente.
-        if not content.isascii() or not content.isdigit():
-            return None
-        if len(content) not in (47, 48):
-            return None
+        return (
+            content.isascii() and content.isdigit() and len(content) in (47, 48)
+            and getattr(validation, "status", None) in (
+                NumericLineValidationStatus.INVALID, NumericLineValidationStatus.INCONCLUSIVE,
+            )
+        )
 
-        status = getattr(validation, "status", None)
-        if status == NumericLineValidationStatus.VALID:
+    def _validation_in_payment_context(self, context, validation):
+        if validation.status != NumericLineValidationStatus.INCONCLUSIVE:
+            return validation
+        line = self._printed_line(context, validation.line_index) or validation
+        return NumericLineValidator().validate(
+            line, reference_barcodes=getattr(context, "barcodes", None), payment_context=True,
+        )
+
+    @staticmethod
+    def _invalidity_reason(validation) -> str | None:
+        """Fonte única: o validador. Só INVALID com dígitos exatos de 47/48."""
+        content = str(getattr(validation, "normalized_content", "") or "")
+        if not content.isascii() or not content.isdigit() or len(content) not in (47, 48):
             return None
-
-        if status == NumericLineValidationStatus.INVALID:
-            # Validador já demonstrou a falha, tipicamente nos DVs.
-            message = str(getattr(validation, "message", "") or "").strip()
-            return message or "Falha na verificação estrutural da linha de pagamento."
-
-        if status != NumericLineValidationStatus.INCONCLUSIVE:
+        if getattr(validation, "status", None) != NumericLineValidationStatus.INVALID:
             return None
-
-        # Casos outrora inconclusivos, mas com cabeçalho estrutural
-        # impossível para linha de arrecadação de 48 dígitos.
-        # Sem o contexto rotulado, continuam inconclusivos.
-        if len(content) == 48:
-            if content[0] != "8":
-                return (
-                    "Uma linha de arrecadação com 48 dígitos deve iniciar "
-                    "com 8; a sequência localizada possui outro início."
-                )
-            if content[2] not in "6789":
-                return (
-                    "O identificador de referência (terceiro dígito) "
-                    "não é um dos indicadores reconhecidos: 6, 7, 8 ou 9."
-                )
-        return None
+        message = str(getattr(validation, "message", "") or "").strip()
+        return message or "Falha na verificação estrutural da linha de pagamento."
 
     def _unique_trusted_location(self, context: AnalysisContext, validation, *, require_all_tokens=False):
         location = self._unique_matching_location(context, validation)

@@ -32,7 +32,10 @@ def test_recovers_visual_line_from_shuffled_ocr_blocks_without_changing_digits()
     assert result[0].source == "ocr"
     assert result[0].digit_count == 48
     assert result[0].raw_content.startswith("012345678901 ")
-    assert NumericLineValidator().validate(result[0]).status.value == "inconclusive"
+    # Quatro blocos impressos sem o prefixo 8: regra FEBRABAN violada (D4).
+    validation = NumericLineValidator().validate(result[0])
+    assert validation.status.value == "invalid"
+    assert validation.violations[0] == "FIRST_DIGIT_NOT_8"
 
 
 @pytest.mark.parametrize("change", [

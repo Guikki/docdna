@@ -6,14 +6,19 @@
         <h1>Revisão de evidências financeiras</h1>
         <p>{{ document.filename }}</p>
         <p>SHA-256 · {{ document.sha256 or "Indisponível" }}</p>
-        <p>O histórico preserva as leituras automáticas. A identificação do revisor é declarada no formulário.</p>
+        {% if document.analysis_runtime %}
+        <p>SHA-256 do backend na análise · <code>{{ document.analysis_runtime.backend_source_sha256 }}</code></p>
+        {% endif %}
+        <p>O histórico preserva as leituras automáticas. Para registrar uma decisão, use sua credencial de revisão.</p>
         <a href="/analyses/{{ analysis_id }}/forensic-report.pdf">Baixar relatório PDF</a>
         <a href="/analyses/{{ analysis_id }}/evidence-graph">Consultar grafo JSON</a>
         <a href="/analyses/{{ analysis_id }}/forensic-review/history">Consultar histórico auditável</a>
+        <a href="/analyses/{{ analysis_id }}/case-audit/DOCDNA_CASE_AUDIT.html{% if finding_reference %}#{{ finding_reference | urlencode }}{% endif %}">Abrir dossiê forense</a>
         {% if finding %}
         <h2>{{ finding.title }}</h2>
         <p>{{ finding.description }}</p>
         <p><code>{{ finding_reference }}</code></p>
+        <a href="/analyses/{{ analysis_id }}/forensic-finding?reference={{ finding_reference | urlencode }}">Consultar reconstrução do achado</a>
         {% endif %}
     </section>
     {% for node in comparisons %}
@@ -80,6 +85,7 @@
                 <input type="hidden" name="finding_sha256" value="{{ finding_sha256 }}">
             {% endif %}
             <label>Revisor <input name="reviewer" required maxlength="120"></label>
+            <label>Credencial <input type="password" name="review_token" required maxlength="256" autocomplete="off"></label>
             <label>Decisão
                 <select name="decision" required>
                     <option value="inconclusive">Inconclusivo</option>

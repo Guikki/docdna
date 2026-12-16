@@ -148,12 +148,22 @@ class BatchExportViewBuilder:
             # Não computa esses registros nos findings/score individuais.
             "identifier_observations": list(identifier_observations or []),
             "identifier_comparisons": list(identifier_comparisons or []),
-            # Findings contextuais não são resultados INVALID do validador.
+            # Achado contextual: mesma regra do validador, aplicada quando o
+            # contexto (rótulo/ITF adjacente) identifica a linha de pagamento.
             "contextual_payment_line_findings": [
                 {"analysis_id": str(analysis.get("id") or ""), **evidence}
                 for analysis in normalized_analysis_views
                 for evidence in analysis.get("evidences", [])
                 if evidence.get("code") == "PAYMENT_LINE_INVALID_STRUCTURE"
+            ],
+            # Etapa 2: total impresso × valores codificados íntegros.
+            "printed_amount_findings": [
+                {"analysis_id": str(analysis.get("id") or ""), **evidence}
+                for analysis in normalized_analysis_views
+                for evidence in analysis.get("evidences", [])
+                if evidence.get("code") in {
+                    "PRINTED_AMOUNT_DIVERGES_FROM_ENCODED", "PRINTED_AMOUNT_DIVERGES_FROM_ONE_ENCODED",
+                }
             ],
         }
 

@@ -157,7 +157,7 @@ def test_triagem_sinaliza_valores_distintos_sem_modificar_status_individual():
     assert records[0]["analytical_status_label"] == "Sem apontamentos"
     assert records[0]["triage_priority"] == 2
     assert "vínculo" in records[0]["reasons"]
-    assert "04 - Financeiro" in records[0]["reasons"]
+    assert "11 - Financeiro" in records[0]["reasons"]
     assert records[0]["mismatch_count"] == 0  # não promove a MISMATCH
 
 
@@ -193,12 +193,12 @@ def test_exportacao_unificada_preserva_registros_e_retira_abas_a(tmp_path, monke
     exported = service.export(_batch(doc))
     wb = load_workbook(exported["file_path"], read_only=True)
     try:
-        assert "04 - Financeiro" in wb.sheetnames
+        assert "11 - Financeiro" in wb.sheetnames
         assert "04A - Reconciliação" not in wb.sheetnames
         assert "00A - Triagem" not in wb.sheetnames
-        assert "00 - Resumo" in wb.sheetnames
-        assert "01 - Documentos" in wb.sheetnames
-        ws = wb["04 - Financeiro"]
+        assert "07 - Resumo técnico" in wb.sheetnames
+        assert "08 - Documentos" in wb.sheetnames
+        ws = wb["11 - Financeiro"]
         assert ws.max_row == 4  # header, resumo e dois valores
         assert ws.cell(2, 3).value == "Reconciliação — resumo"
         assert ws.cell(3, 3).value == "Reconciliação — valor observado"

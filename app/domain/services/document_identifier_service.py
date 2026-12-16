@@ -206,6 +206,137 @@ class DocumentIdentifierService:
                 break
         return regions
 
+    # ------------------------------------------------------------------ Etapa 3
+    # Releitura só da faixa de valores sob uma fileira de rótulos (D7, D10).
+    _BAND_TOP = .35      # alturas de rótulo abaixo da base da fileira
+    _BAND_BOTTOM = 2.6
+    _INFLATED = 1.6      # caixa de rótulo mais alta que isso × mediana = inflada
+
+    def propose_value_bands(self, boxes: Iterable[Any]) -> list[dict]:
+        """Faixas logo abaixo de fileiras com ≥ 2 rótulos de identificador.
+
+        A geometria usa a mediana das caixas da fileira: caixas infladas por
+        ícones ou fios (comuns no canhoto) não deslocam a faixa.
+        """
+        groups = []
+        for page, row in self._visual_lines(boxes):
+            text = " ".join(str(self._get(b, "text", "")) for b in row)
+            kinds = {k for k, p in self._HEADER_LABELS.items() if k != "holder" and p.search(text)}
+            if not kinds or not self._is_label_row(text):
+                continue
+            top = min(float(self._get(b, "top")) for b in row)
+            bottom = max(float(self._get(b, "top")) + float(self._get(b, "height")) for b in row)
+            if groups and groups[-1]["page"] == page and top < groups[-1]["bottom"]:
+                groups[-1]["boxes"].extend(row)
+                groups[-1]["kinds"].update(kinds)
+                groups[-1]["bottom"] = max(bottom, groups[-1]["bottom"])
+            else:
+                groups.append({"page": page, "boxes": list(row), "kinds": kinds, "bottom": bottom})
+        bands = []
+        for group in groups:
+            if len(group["kinds"]) < 2:
+                continue
+            height = median(float(self._get(b, "height")) for b in group["boxes"])
+            if height <= 0:
+                continue
+            clean = [b for b in group["boxes"] if float(self._get(b, "height")) <= self._INFLATED * height]
+            row_top = median(float(self._get(b, "top")) for b in clean)
+            base = row_top + height
+            left = min(float(self._get(b, "left")) for b in clean) - 2 * height
+            right = max(float(self._get(b, "left")) + float(self._get(b, "width")) for b in clean) + 5 * height
+            bounds = (max(0.0, left), base + self._BAND_TOP * height, right, base + self._BAND_BOTTOM * height)
+            bands.append({
+                "page_number": group["page"], "kinds": sorted(group["kinds"]),
+                "bounds_ocr_pixels": bounds, "label_row_top": row_top, "label_height": height,
+                "label_boxes": group["boxes"],
+            })
+            if len(bands) == 4:
+                break
+        return bands
+
+    _OTHER_STUB_LABELS = re.compile(
+        r"(?<!\w)(?:m[eê]s\s+refer[eê]ncia|vencimento|total\s+a\s+pagar|valor(?:\s+a\s+pagar)?)(?!\w)", re.I)
+
+    @classmethod
+    def _is_label_row(cls, text: str) -> bool:
+        """Fileira só de rótulos (canhoto): sem valores na própria linha e sem frase."""
+        if re.search(r"\d{6}", text):
+            return False
+        rest = text
+        for pattern in (*cls._HEADER_LABELS.values(), cls._OTHER_STUB_LABELS):
+            rest = pattern.sub(" ", rest)
+        return not re.search(r"[A-Za-zÀ-ÿ]{4,}", rest)
+
+    ESCALATION_SCALE = 6
+
+    def kinds_without_reliable_reading(self, observations: Iterable[dict]) -> set[str]:
+        """Campos lidos só com confiança insuficiente (sem leitura confiável)."""
+        seen, reliable = set(), set()
+        for item in observations:
+            if item.get("partial_reading") or item.get("kind") == "holder":
+                continue
+            seen.add(item["kind"])
+            if self._reliable_reading(item) or item.get("source") == "NATIVE_SPAN":
+                reliable.add(item["kind"])
+        return seen - reliable
+
+    def extract_value_bands(self, bands: list[dict], band_boxes: Iterable[Any], *, scale: int = 4) -> list[dict]:
+        """Associa os valores relidos aos rótulos da fileira (por coluna)."""
+        band_boxes = list(band_boxes)
+        observations = []
+        for band in bands:
+            bounds = tuple(band["bounds_ocr_pixels"])
+            values = [b for b in band_boxes if self._get(b, "page_number") == band["page_number"]
+                      and tuple(self._get(b, "region_bounds") or ()) == bounds]
+            if not values:
+                continue
+            height, row_top = band["label_height"], band["label_row_top"]
+            labels = [
+                b if float(self._get(b, "height")) <= self._INFLATED * height else SimpleNamespace(
+                    page_number=self._get(b, "page_number"), text=self._get(b, "text"),
+                    confidence=self._get(b, "confidence"), left=self._get(b, "left"),
+                    width=self._get(b, "width"), top=row_top, height=height,
+                )
+                for b in band["label_boxes"]
+            ]
+            value_ids = {id(b) for b in values}
+            for item in self._extract_stacked_fields([*labels, *values]):
+                region = item.get("value_region") or {}
+                inside = [b for b in values if self._same_location(
+                    {"page_number": item["page_number"], "value_region": region},
+                    {"page_number": item["page_number"], "value_region": {
+                        k: self._number(self._get(b, k)) for k in self._LOCATION_KEYS}},
+                )]
+                if not inside or not all(id(b) in value_ids for b in inside):
+                    continue
+                confidences = [self._number(self._get(b, "confidence")) for b in inside]
+                item.update(
+                    source="OCR_CELL", label_confidence=item.get("confidence"),
+                    confidence=min(confidences) if None not in confidences else None,
+                    ocr_configuration={
+                        "render_scale": scale, "psm": 6, "preprocessing": "cinza + autocontraste",
+                        "whitelist": "0123456789-/", "band_bounds_ocr_pixels": bounds,
+                    },
+                )
+                observations.append(item)
+        return observations
+
+    def supersede_region_readings(self, observations: list[dict], band_observations: list[dict]) -> list[dict]:
+        """D10: a leitura da faixa substitui a releitura de região do mesmo campo.
+
+        A leitura substituída fica registrada em ``superseded_readings`` (rastreável).
+        """
+        kept = []
+        for item in observations:
+            replacement = next((band for band in band_observations
+                                if item.get("source") == "OCR_REGION" and band["kind"] == item["kind"]
+                                and self._same_location(band, item)), None)
+            if replacement is None:
+                kept.append(item)
+            else:
+                replacement.setdefault("superseded_readings", []).append(self._reading_evidence(item))
+        return [*kept, *band_observations]
+
     def annotate_region_conflicts(
         self, observations: list[dict], original_boxes: Iterable[Any],
         original_observations: Iterable[dict] = (),
@@ -315,14 +446,19 @@ class DocumentIdentifierService:
                     or (item["reading_status"] == "INCONCLUSIVE"
                         and (alternatives or not item.get("page_number")))):
                 blocked.add(item["kind"])
+        formatted = {kind: self._printed_format(value, [i for i in items if i["kind"] == kind])
+                     for kind, value in confirmed.items()}
         for item in items:
             kind = item["kind"]
+            item.pop("formatted_value", None)
             if len(distinct[kind]) > 1 or kind in ambiguous:
                 item.update(selection_status="AMBIGUOUS", selected_value=None)
             elif kind in blocked or kind not in confirmed:
                 item.update(selection_status="INCONCLUSIVE", selected_value=None)
             else:
                 item.update(selection_status="CONFIRMED", selected_value=confirmed[kind])
+                if formatted.get(kind):
+                    item["formatted_value"] = formatted[kind]
             item.pop("comparison_reason", None)
             if len(distinct[kind]) > 1:
                 item["comparison_reason"] = "Cruzamento suspenso: há valores distintos para o campo no documento."
@@ -330,11 +466,32 @@ class DocumentIdentifierService:
                 item["comparison_reason"] = "Cruzamento suspenso: há incerteza na leitura do campo."
         return items
 
+    _PRINTED_CHECK_DIGIT = re.compile(r"(?<![\d-])(\d{6,23})\s?-\s?(\d)(?![\d-])")
+
+    @classmethod
+    def _printed_format(cls, value: str, items: list[dict]) -> str | None:
+        """Forma impressa com DV separado (ex.: 38175092647-8), se única entre as leituras.
+
+        ``value`` continua só com dígitos (contrato de comparação); o formato
+        impresso é preservado à parte, sem validar o DV (algoritmo não publicado).
+        """
+        if not value or items[0]["kind"] != "automatic_debit":
+            return None
+        forms = {
+            f"{body}-{dv}"
+            for item in items
+            for match in cls._PRINTED_CHECK_DIGIT.finditer(str(item.get("raw_excerpt") or ""))
+            for body, dv in [match.groups()]
+            if body + dv == value
+        }
+        return next(iter(forms)) if len(forms) == 1 else None
+
     @staticmethod
     def _reading_evidence(observation: dict) -> dict:
         return {key: value for key, value in observation.items() if key not in {
             "alternative_readings", "supporting_readings", "reading_status", "reading_conflict",
             "review_reason", "comparison_reason", "selection_status", "selected_value",
+            "formatted_value", "superseded_readings",
         }}
 
     @classmethod
@@ -710,7 +867,12 @@ class DocumentIdentifierService:
                 height = self._number(self._get(box, "height")) or 14
                 # Ordem vertical já está classificada: basta comparar com
                 # a última linha; não percorrer todas as linhas da página.
-                if lines and abs(top - float(self._get(lines[-1][0], "top"))) <= min(10, max(4, height*.4)):
+                # Próxima da caixa mais recente E a até 2× a tolerância da
+                # primeira: um ruído no início não desloca a linha (Etapa 3),
+                # sem encadear linhas vizinhas do texto nativo.
+                tolerance = min(10, max(4, height*.4))
+                if (lines and abs(top - float(self._get(lines[-1][-1], "top"))) <= tolerance
+                        and abs(top - float(self._get(lines[-1][0], "top"))) <= 2 * tolerance):
                     lines[-1].append(box)
                 else:
                     lines.append([box])
@@ -778,7 +940,7 @@ class DocumentIdentifierService:
         if source == "NATIVE_AGGREGATED":
             # Sem página/coords, não autoriza afirmação de quase-igualdade.
             return 65.0
-        if source in {"OCR_BOX", "OCR_REGION"}:
+        if source in {"OCR_BOX", "OCR_REGION", "OCR_CELL"}:
             conf = cls._number(obs.get("confidence"))
             return conf if conf is not None else 0
         return 0.0

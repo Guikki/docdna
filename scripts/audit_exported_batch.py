@@ -6,6 +6,7 @@ documentos a serviços externos. O JSON contém métricas e hashes, sem payloads
 """
 from __future__ import annotations
 
+import re
 import argparse
 from collections import Counter
 from datetime import datetime, timezone
@@ -27,6 +28,14 @@ from app.domain.rules.numeric_line_validator import NumericLineValidator
 from app.domain.services.document_identifier_service import DocumentIdentifierService
 from app.domain.services.qr_structural_inspector import QrStructuralInspector
 
+
+
+def _sheet(book, suffix: str):
+    """Aba pelo nome sem o prefixo numérico: lê exportações antes e depois da renumeração (Etapa 7)."""
+    for name in book.sheetnames:
+        if re.sub(r"^\d+\s*-\s*", "", name) == suffix:
+            return book[name]
+    raise KeyError(f"Worksheet {suffix} does not exist.")
 
 def inspect_pdf(path: Path) -> dict:
     native = NativeTextReader().read(str(path))
@@ -72,7 +81,7 @@ def audit_workbook(workbook: Path, uploads: Path) -> dict:
     documents = []
     book = load_workbook(workbook, read_only=True, data_only=True)
     try:
-        rows = iter(book["01 - Documentos"].values)
+        rows = iter(_sheet(book, "Documentos").values)
         headers = next(rows)
         for row in rows:
             values = dict(zip(headers, row))

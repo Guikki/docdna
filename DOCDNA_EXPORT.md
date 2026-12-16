@@ -1668,3 +1668,98 @@ Demonstração em `storage/reports/audits/5817c478/abc_upload/`.
 Seguem pendentes autenticação, inspeção manual no navegador, avaliação
 em corpus real independentemente rotulado e validação formal do PDF.
 Nenhum commit, push ou publicação foi executado.
+
+## 2026-12-09 — Consistência do arquivo forense após a auditoria 25
+
+As rotas forenses de análise e lote passam a consultar o snapshot antes
+do estado em memória. A repetição de uma gravação verifica o envelope
+já persistido. Em integração, alterações na lista de achados e nos
+membros em memória conservaram a projeção arquivada. Um snapshot
+corrompido retornou HTTP 409 mesmo com uma análise ativa.
+
+Quatro uploads sintéticos demonstraram o achado aberto do dashboard
+com linha digitável, ITF, geometria e proveniência, uma revisão
+recuperada do histórico, três identidades PDF e um vínculo de ITF
+compartilhado. O PDF técnico foi gerado após esvaziar a memória.
+No benchmark separado, sete PDFs sintéticos produziram cinco ITFs
+corretos, zero falsos positivos ou negativos e sete resultados
+esperados de localização, contexto e elegibilidade.
+
+Comandos e controles em `DOCDNA_ABC_IMPLEMENTATION_REPORT.md`.
+Artefatos em `storage/reports/audits/5817c478/abc_archive_consistency/`.
+
+Passaram **153 testes direcionados** e **2.095 testes na suíte completa**.
+
+## 2026-12-09 — Continuidade após a 26ª auditoria
+
+O backend informa a impressão digital das fontes Python, o HEAD Git e a
+versão do Python. Um Uvicorn local respondeu via HTTP com a mesma
+identidade usada pelo upload de verificação com TestClient. A análise
+registra essa identidade no grafo, no snapshot da revisão e no PDF.
+A rota permite detectar divergência entre o estado capturado na importação
+e as fontes em disco.
+
+A integração reabriu o achado arquivado, refez os três recortes com bytes
+idênticos, conferiu a decisão humana persistida e recompôs as relações
+tipadas do lote. O PDF técnico inclui anexo com a linha impressa, o ITF
+e a página anotada. O controle de alteração da fonte recusou as imagens.
+Os detalhes, limites, arquivos e comandos estão em
+`DOCDNA_ABC_IMPLEMENTATION_REPORT.md`. Artefatos em
+`storage/reports/audits/3bc156d0/abc_runtime/`.
+
+O benchmark de leitores validou cinco ITFs em sete PDFs sintéticos, com zero falsos positivos ou negativos. Passaram **154 testes direcionados** e **2.096 testes na suíte completa**.
+
+## 2026-12-09 — Implementação após a 27ª auditoria
+
+O verificador HTTP confirmou que um worker Uvicorn carregou o manifesto
+v2 com o SHA-256 das fontes Python locais. A mesma identidade aparece
+na reconstrução do achado e no snapshot revisado.
+
+O endpoint de reconstrução conecta achado, confronto, observações,
+validações, proveniência e recortes. A integração recuperou o JSON e
+os recortes após a perda de memória. A gravação de revisões exige
+credencial individual provisionada. O banco rejeitou atualização,
+exclusão e substituição de registros. O histórico foi reaberto em
+processo novo e o grafo recuperado conservou relações tipadas entre
+documentos e entre leituras da mesma inscrição.
+
+O benchmark em sete PDFs sintéticos recuperou cinco ITFs esperados
+sem falsos positivos ou negativos. O PDF técnico trouxe o anexo visual
+e a revisão autorizada. Resultados, comandos e limites em
+`DOCDNA_ABC_IMPLEMENTATION_REPORT.md`. Artefatos em
+`storage/reports/audits/27/abc_verified/`.
+
+Passaram **155 testes direcionados** e **2.097 testes na suíte completa**.
+
+## 2026-12-09 — Dossiês técnicos a partir do arquivo forense
+
+Os dashboards individual e de lote oferecem dossiês HTML, Markdown e
+JSON. A projeção reúne achados financeiros localizados, observações e
+validações, valores por fonte, estados de vínculo e relações entre
+documentos. Os links de evidência levam ao PDF e aos recortes verificados
+por SHA-256. O dossiê também abre com a análise e o lote fora da memória.
+
+As seis referências de confronto de `8f5818aa` coincidiram com o Excel
+de referência, e os 18 recortes abriram dos seis originais. A sequência
+de 40 dígitos conservou seu estado inconclusivo. As observações
+cadastrais passam a integrar novas projeções de grafo. Dossiês históricos
+sinalizam a ausência dessa estrutura quando aplicável.
+
+Artefatos individuais e consolidados em
+`storage/reports/audits/8f5818aa/case_audit/`. Os controles, comandos e
+arquivos modificados constam em `DOCDNA_ABC_IMPLEMENTATION_REPORT.md`.
+
+Passaram **153 testes direcionados** e **2.104 testes na suíte completa**.
+
+O upload de verificação, com armazenamento temporário, reproduziu as seis referências e confirmou as coincidências cadastrais, a observação ambígua e os três formatos. Métricas em current_pipeline_validation.json.
+
+O dossiê agora inclui o SHA-256 do snapshot de cada achado e as
+relações do grafo entre decisões, comparações, observações monetárias e
+códigos de origem. A associação é conferida com a referência do próprio
+confronto e com a página e a geometria registradas nas observações
+originais, quando disponíveis. O resumo visual explicita os sistemas de
+coordenadas usados pela linha impressa e pelo ITF.
+
+Na rodada atual passaram **156 testes direcionados** e **2.107 testes na
+suíte completa**. Os seis dossiês documentais foram reexportados no
+consolidado e o caso inconclusivo também foi reexportado individualmente.

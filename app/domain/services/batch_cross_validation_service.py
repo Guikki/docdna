@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any
 
 from app.domain.builders.evidence_report_builder import (
@@ -20,6 +21,12 @@ from app.domain.comparators.image_fingerprint_cross_comparator import (
 from app.domain.comparators.qrcode_fingerprint_cross_comparator import (
     QRCodeFingerprintCrossComparator,
 )
+from app.domain.comparators.pix_dynamic_reuse_comparator import (
+    PixDynamicReuseComparator,
+)
+from app.domain.comparators.state_registration_comparator import (
+    StateRegistrationAcrossUfsComparator,
+)
 from app.domain.models.batch import Batch
 from app.domain.models.cross_validation_result import (
     CrossValidationResult,
@@ -29,6 +36,19 @@ from app.domain.models.evidence_report import (
 )
 from app.domain.services.document_identifier_service import (
     DocumentIdentifierService,
+)
+from app.domain.services.identifier_similarity_engine import (
+    IdentifierSimilarityEngine,
+)
+from app.domain.services.template_family_service import (
+    TemplateFamilyService,
+)
+from app.domain.services.convergence_engine import (
+    ConvergenceEngine,
+    holder_of,
+)
+from app.domain.services.conclusion_writer import (
+    ConclusionWriter,
 )
 from app.infrastructure.repositories.analysis_memory_repository import (
     AnalysisMemoryRepository,
@@ -55,6 +75,8 @@ class BatchCrossValidationService:
                 DuplicateItfDifferentNumericLineComparator(),
                 self._image_fingerprint_comparator,
                 QRCodeFingerprintCrossComparator(),
+                PixDynamicReuseComparator(),
+                StateRegistrationAcrossUfsComparator(),
             ]
         )
 
@@ -63,6 +85,11 @@ class BatchCrossValidationService:
         )
 
         self._identifier_service = DocumentIdentifierService()
+        self._similarity_engine = IdentifierSimilarityEngine()
+        self._template_family_service = TemplateFamilyService()
+        self._convergence_engine = ConvergenceEngine()
+        self._conclusion_writer = ConclusionWriter()
+        self._batch_conclusion: dict[str, Any] | None = None
         self._identifier_comparisons: list[dict[str, Any]] = []
 
         self._performance_report: (
@@ -75,6 +102,36 @@ class BatchCrossValidationService:
         self,
     ) -> dict[str, Any] | None:
         return self._performance_report
+
+    @property
+    def batch_conclusion(self) -> dict[str, Any] | None:
+        """Conclusão do lote (modelos determinísticos) e relevância por documento."""
+        return self._batch_conclusion
+
+    def _conclude(self, analyses: list[dict[str, Any]], findings) -> dict[str, Any]:
+        holders = {str(a.get("id")): holder_of(a) for a in analyses if isinstance(a, dict)}
+        convergences: dict[str, dict[str, Any]] = {}
+        for analysis in analyses:
+            if not isinstance(analysis, dict) or not analysis.get("id"):
+                continue
+            convergence = self._convergence_engine.evaluate(
+                analysis, cross_findings=findings,
+                identifier_comparisons=self._identifier_comparisons, holders=holders, scope="lote",
+            )
+            convergences[str(analysis["id"])] = convergence
+            # A análise guardada passa a refletir o cruzamento do lote.
+            analysis.update(
+                relevance=convergence["relevance"], convergence=convergence,
+                conclusion=self._conclusion_writer.document(analysis, convergence),
+            )
+        conclusion = self._conclusion_writer.batch(
+            analyses, convergences, findings, self._identifier_comparisons,
+        )
+        conclusion["documents"] = {
+            aid: {"relevance": c["relevance"], "independent_counts": c["independent_counts"]}
+            for aid, c in convergences.items()
+        }
+        return conclusion
 
     @property
     def identifier_comparisons(self) -> list[dict[str, Any]]:
@@ -208,6 +265,7 @@ class BatchCrossValidationService:
 
         self._performance_report = None
         self._identifier_comparisons = []
+        self._batch_conclusion = None
 
         with timer.measure(
             "load_batch_analyses"
@@ -253,6 +311,20 @@ class BatchCrossValidationService:
         # Não altera as métricas dos comparadores formais. Retorna em
         # canal observacional separado, para futura inclusão na triagem.
         self._identifier_comparisons = self._identifier_service.compare(analyses)
+        # Etapa 4: quase igualdade entre tipos e no mesmo documento.
+        with timer.measure("identifier_similarity"):
+            self._identifier_comparisons += self._similarity_engine.compare(analyses)
+            families = self._template_family_service.build(analyses, self._identifier_comparisons)
+            # Critério frouxo só dentro da família, como reforço (não entra na relevância).
+            self._identifier_comparisons += self._similarity_engine.family_reinforcement(
+                analyses, families, self._identifier_comparisons)
+        if families:
+            execution = replace(execution, result=CrossValidationResult(
+                findings=[*execution.result.findings, *families]))
+
+        # Etapa 6: relevância por convergência (escopo lote) e conclusões.
+        with timer.measure("convergence"):
+            self._batch_conclusion = self._conclude(analyses, execution.result.findings)
 
         metrics = execution.metrics
 

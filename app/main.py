@@ -1,6 +1,11 @@
 from typing import Any
 from uuid import UUID
 from pathlib import Path
+from os import getpid
+from os import environ
+from hashlib import sha256
+from hmac import compare_digest
+import json
 from urllib.parse import urlencode
 
 from fastapi import FastAPI, Form, HTTPException, Request
@@ -11,6 +16,7 @@ from fastapi.templating import Jinja2Templates
 
 from app.api.routes import api_router
 from app.config.settings import settings
+from app.config.runtime_identity import SOURCE_ROOT, analysis_runtime_identity, source_digest
 from app.domain.services.batch_cross_validation_service import (
     BatchCrossValidationService,
 )
@@ -19,8 +25,11 @@ from app.domain.services.batch_finding_aggregation_service import (
 )
 from app.domain.services.forensic_evidence_graph import (
     build_evidence_graph, build_review_snapshot, find_finding_target, merge_evidence_graphs,
+    reconstruct_finding,
 )
 from app.domain.services.forensic_pdf_report import render_forensic_report
+from app.domain.services.docdna_case_audit import build_case_audit
+from app.frontend.exports.docdna_case_audit_html import render_case_audit_html, render_case_audit_markdown
 from app.domain.services.forensic_visual_evidence import render_comparison_crop
 from app.frontend.investigations.builders.investigation_view_builder import (
     InvestigationViewBuilder,
@@ -57,6 +66,22 @@ app = FastAPI(
     description=settings.PROJECT_SLOGAN,
     version="0.1.0",
 )
+
+
+@app.get("/runtime-version")
+def runtime_version():
+    identity = analysis_runtime_identity()
+    try:
+        disk_digest = source_digest(SOURCE_ROOT)
+    except OSError:
+        disk_digest = None
+    return {
+        **identity,
+        "process_id": getpid(),
+        "disk_source_matches": (
+            disk_digest == identity["backend_source_sha256"] if disk_digest is not None else None
+        ),
+    }
 
 
 # Arquivos estáticos do frontend
@@ -124,10 +149,13 @@ def _load_forensic_archive(kind, identifier):
 
 
 def _forensic_package(analysis_id: UUID):
+    archived = _load_forensic_archive("analysis", analysis_id)
+    if archived is not None:
+        return archived
     analysis = analysis_repository.get_by_id(analysis_id)
     if analysis is not None:
         return {"graph": build_evidence_graph(analysis), "source": analysis.get("saved_path")}
-    return _load_forensic_archive("analysis", analysis_id)
+    return None
 
 
 def _forensic_graph(analysis_id: UUID):
@@ -189,24 +217,74 @@ def forensic_review_crop(analysis_id: UUID, line_index: int, region: str):
     return Response(png, media_type="image/png", headers={"Cache-Control": "no-store"})
 
 
-@app.get("/batches/{batch_id}/evidence-graph")
-def batch_evidence_graph(batch_id: UUID):
-    batch = batch_repository.get_by_id(batch_id)
-    member_ids = (
-        [str(document.analysis_id) for document in batch.documents if document.analysis_id is not None]
-        if batch is not None else _load_forensic_archive("batch", batch_id)
-    )
+def _batch_forensic_packages(batch_id):
+    member_ids = _load_forensic_archive("batch", batch_id)
+    if member_ids is None:
+        batch = batch_repository.get_by_id(batch_id)
+        if batch is not None:
+            member_ids = [
+                str(document.analysis_id) for document in batch.documents if document.analysis_id is not None
+            ]
     if member_ids is None:
         raise HTTPException(status_code=404, detail="Lote não encontrado.")
-    graphs = []
+    packages = []
     missing = []
     for member_id in dict.fromkeys(member_ids):
         package = _forensic_package(UUID(member_id))
         if package is None:
             missing.append(member_id)
         else:
-            graphs.append(package["graph"])
-    return {**merge_evidence_graphs(graphs), "missing_analysis_ids": missing}
+            packages.append((member_id, package))
+    return packages, missing
+
+
+@app.get("/batches/{batch_id}/evidence-graph")
+def batch_evidence_graph(batch_id: UUID):
+    packages, missing = _batch_forensic_packages(batch_id)
+    return {
+        **merge_evidence_graphs(package["graph"] for _, package in packages),
+        "missing_analysis_ids": missing,
+    }
+
+
+def _case_audit_response(format_name, scope, identifier, packages, missing=()):
+    if format_name not in {"html", "md", "json"}:
+        raise HTTPException(status_code=404, detail="Formato do dossiê indisponível.")
+    dossier = build_case_audit(scope, identifier, packages, missing)
+    headers = {"Cache-Control": "no-store"}
+    if format_name == "html":
+        return Response(render_case_audit_html(dossier, templates.env), media_type="text/html", headers=headers)
+    if format_name == "md":
+        return Response(render_case_audit_markdown(dossier), media_type="text/markdown", headers=headers)
+    return Response(json.dumps(dossier, ensure_ascii=False), media_type="application/json", headers=headers)
+
+
+@app.get("/analyses/{analysis_id}/case-audit/original.pdf")
+def case_audit_original(analysis_id: UUID):
+    package = _forensic_package(analysis_id)
+    if not package or not package.get("source"):
+        raise HTTPException(status_code=404, detail="PDF original indisponível.")
+    try:
+        original = Path(package["source"]).read_bytes()
+    except OSError as error:
+        raise HTTPException(status_code=404, detail="PDF original indisponível.") from error
+    if sha256(original).hexdigest() != package["graph"]["nodes"][0]["data"].get("sha256"):
+        raise HTTPException(status_code=409, detail="SHA-256 divergente do PDF original.")
+    return Response(original, media_type="application/pdf", headers={"Cache-Control": "no-store"})
+
+
+@app.get("/analyses/{analysis_id}/case-audit/DOCDNA_CASE_AUDIT.{format_name}")
+def analysis_case_audit(analysis_id: UUID, format_name: str):
+    package = _forensic_package(analysis_id)
+    if package is None:
+        raise HTTPException(status_code=404, detail="Análise não encontrada.")
+    return _case_audit_response(format_name, "analysis", analysis_id, [(analysis_id, package)])
+
+
+@app.get("/batches/{batch_id}/case-audit/DOCDNA_CASE_AUDIT.{format_name}")
+def batch_case_audit(batch_id: UUID, format_name: str):
+    packages, missing = _batch_forensic_packages(batch_id)
+    return _case_audit_response(format_name, "batch", batch_id, packages, missing)
 
 
 @app.get("/analyses/{analysis_id}/forensic-review", name="forensic_review")
@@ -258,6 +336,23 @@ def forensic_review(request: Request, analysis_id: UUID, finding: str | None = N
     })
 
 
+@app.get("/analyses/{analysis_id}/forensic-finding")
+def forensic_finding(analysis_id: UUID, reference: str):
+    package = _forensic_package(analysis_id)
+    if package is None:
+        raise HTTPException(status_code=404, detail="Análise não encontrada.")
+    evidence = reconstruct_finding(package["graph"], reference)
+    if evidence is None:
+        raise HTTPException(status_code=404, detail="Achado sem confronto inequívoco nesta análise.")
+    data = evidence["target"]["data"]
+    details = data.get("evidence_details") or {}
+    crops = {}
+    if package.get("source") and details.get("line_bounds_ocr") and details.get("itf_bounds_pdf"):
+        base = f"/analyses/{analysis_id}/forensic-review/crops/{data['line_index']}"
+        crops = {region: f"{base}/{region}" for region in ("line", "itf", "overview")}
+    return {**evidence, "graph_sha256": snapshot_digest(package["graph"]), "crop_urls": crops}
+
+
 @app.post("/analyses/{analysis_id}/forensic-review")
 def record_forensic_review(
     analysis_id: UUID,
@@ -268,17 +363,31 @@ def record_forensic_review(
     reason: str = Form(min_length=1, max_length=2000),
     finding_reference: str | None = Form(default=None, max_length=200),
     finding_sha256: str | None = Form(default=None, pattern="^[a-f0-9]{64}$"),
+    review_token: str = Form(default="", max_length=256),
 ):
+    try:
+        reviewers = json.loads(environ.get("DOCDNA_REVIEWER_TOKEN_HASHES", "{}"))
+    except ValueError:
+        reviewers = {}
+    reviewer = reviewer.strip()
+    expected = reviewers.get(reviewer) if isinstance(reviewers, dict) else None
+    if (
+        not review_token or not isinstance(expected, str)
+        or not expected.isascii()
+        or not compare_digest(expected, sha256(review_token.encode("utf-8")).hexdigest())
+    ):
+        raise HTTPException(status_code=403, detail="Credencial de revisão inválida ou sem autorização.")
     graph = _forensic_graph(analysis_id)
     target = build_review_snapshot(graph, target_id)
     if target is None:
         raise HTTPException(status_code=404, detail="Confronto não encontrado nesta análise.")
-    if not reviewer.strip() or not reason.strip():
-        raise HTTPException(status_code=422, detail="Identificação e justificativa são obrigatórias.")
+    if not reason.strip():
+        raise HTTPException(status_code=422, detail="Justificativa obrigatória.")
     if snapshot_digest(target) != target_sha256:
         raise HTTPException(status_code=409, detail="A evidência mudou. Reabra a revisão e confira o alvo.")
     decision_data = {
-        "target_id": target_id, "reviewer": reviewer.strip(), "decision": decision, "reason": reason.strip(),
+        "target_id": target_id, "reviewer": reviewer, "decision": decision, "reason": reason.strip(),
+        "authorization": "reviewer_token",
     }
     redirect = f"/analyses/{analysis_id}/forensic-review"
     if finding_reference is not None:
@@ -322,9 +431,25 @@ def forensic_review_history(analysis_id: UUID):
 
 @app.get("/analyses/{analysis_id}/forensic-report.pdf")
 def forensic_report(analysis_id: UUID):
-    graph = _forensic_graph(analysis_id)
+    package = _forensic_package(analysis_id)
+    if package is None:
+        raise HTTPException(status_code=404, detail="Análise não encontrada.")
+    graph = package["graph"]
+    source = package.get("source")
+
+    def render_crop(details, region):
+        if not source:
+            return None
+        try:
+            return render_comparison_crop(Path(source), graph["nodes"][0]["data"]["sha256"], details, region)
+        except (OSError, RuntimeError, ValueError):
+            return None
+
     return Response(
-        render_forensic_report(graph, _forensic_review_records(analysis_id), graph_sha256=snapshot_digest(graph)),
+        render_forensic_report(
+            graph, _forensic_review_records(analysis_id),
+            graph_sha256=snapshot_digest(graph), render_crop=render_crop,
+        ),
         media_type="application/pdf",
         headers={"Content-Disposition": f'attachment; filename="docdna-{analysis_id}.pdf"'},
     )
@@ -633,6 +758,8 @@ def batch_result(
     )
 
     if batch is None:
+        if _load_forensic_archive("batch", batch_id) is not None:
+            return RedirectResponse(f"/batches/{batch_id}/case-audit/DOCDNA_CASE_AUDIT.html")
         raise HTTPException(
             status_code=404,
             detail=(

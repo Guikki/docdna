@@ -29,6 +29,12 @@ def build_evidence_graph(analysis: dict[str, Any]) -> dict[str, Any]:
         "id": document_id, "type": "document",
         "data": {"filename": analysis.get("original_filename"), "sha256": analysis.get("sha256")},
     }
+    if analysis.get("analysis_runtime") is not None:
+        nodes[document_id]["data"]["analysis_runtime"] = analysis["analysis_runtime"].copy()
+    if "document_identifiers" in analysis:
+        nodes[document_id]["data"]["document_identifiers_captured"] = True
+        for index, identifier in enumerate(analysis["document_identifiers"] or [], 1):
+            add("document_identifier", index, identifier)
     for line in analysis.get("printed_numeric_lines") or []:
         add("printed_line", line.line_index, asdict(line))
     for barcode in analysis.get("barcodes") or []:
@@ -127,6 +133,27 @@ def find_finding_target(graph, reference):
 
 def build_batch_evidence_graph(analyses):
     return merge_evidence_graphs(build_evidence_graph(analysis) for analysis in analyses)
+
+
+def reconstruct_finding(graph, reference):
+    selected = find_finding_target(graph, reference)
+    if selected is None:
+        return None
+    finding, target = selected
+    snapshot = build_review_snapshot(graph, target["id"])
+    observation_ids = {node["id"] for node in snapshot["dependencies"]}
+    nodes = {node["id"]: node for node in graph["nodes"]}
+    evaluations = [
+        edge for edge in graph["edges"]
+        if edge["type"] == "evaluates" and edge["to"] in observation_ids
+        and nodes.get(edge["from"], {}).get("type") == "normative_validation"
+    ]
+    return {
+        "finding": finding,
+        "target": snapshot,
+        "validations": [nodes[node_id] for node_id in sorted({edge["from"] for edge in evaluations})],
+        "relations": [{"from": finding["id"], "to": target["id"], "type": "derived_from"}, *evaluations],
+    }
 
 
 def merge_evidence_graphs(graphs):

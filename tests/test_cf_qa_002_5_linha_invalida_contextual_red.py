@@ -167,7 +167,8 @@ def _codes(context):
     "digits, expected_validator_status",
     [
         (_invalid_collection_dv(), NumericLineValidationStatus.INVALID),
-        ("845" + "1" * 45, NumericLineValidationStatus.INCONCLUSIVE),
+        # 3º dígito 5 não existe no padrão: regra determinística, logo INVÁLIDA (D4).
+        ("845" + "1" * 45, NumericLineValidationStatus.INVALID),
         ("5" + _valid_collection_line()[1:], NumericLineValidationStatus.INCONCLUSIVE),
         (_invalid_bank_dv(), NumericLineValidationStatus.INVALID),
     ],

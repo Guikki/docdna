@@ -307,4 +307,15 @@ def test_upload_realmente_encaminha_caixas_ocr_ao_servico(monkeypatch, tmp_path)
     }
     assert result["values"][2]["page_number"] == 2
     assert result["comparisons"][0]["sources"] == ["ITF", "PIX", "PRINTED"]
-    assert output["evidences"] == []
+    # Etapa 2: total impresso diferente dos dois valores codificados íntegros
+    # na mesma página é regra determinística ⇒ achado Alto, com origem.
+    [evidence] = output["evidences"]
+    assert evidence.code == "PRINTED_AMOUNT_DIVERGES_FROM_ENCODED"
+    assert evidence.severity.value == "high"
+    assert evidence.evidence_details["page"] == 2
+    assert evidence.evidence_details["printed"]["amount"] == "219.40"
+    assert {e["source"]: e["amount"] for e in evidence.evidence_details["encoded"]} == {
+        "ITF": "839.15", "PIX": "1.50",
+    }
+    assert output["payment_instruments"]["itf"]["amount"] == "839.15"
+    assert output["payment_instruments"]["pix"]["amount"] == "1.50"

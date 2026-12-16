@@ -195,6 +195,35 @@ class AnalysisContextBuilder:
                     document_identifiers.extend(
                         identifier_service.annotate_region_conflicts(recovered, ocr_text_boxes, document_identifiers)
                     )
+            # Etapa 3 (D10): releitura só da faixa de valores; substitui a
+            # releitura de região do mesmo campo; conflito restante = ambíguo.
+            bands = identifier_service.propose_value_bands(ocr_text_boxes)
+            if bands:
+                band_boxes = OcrReader(language="por").read_value_bands(source, bands)
+                band_observations = identifier_service.annotate_region_conflicts(
+                    identifier_service.extract_value_bands(bands, band_boxes),
+                    ocr_text_boxes, document_identifiers,
+                )
+                document_identifiers = identifier_service.supersede_region_readings(
+                    document_identifiers, band_observations,
+                )
+                # Escalonamento: só campos sem nenhuma leitura confiável ganham
+                # uma releitura da faixa em 6×; discordância vira ambiguidade.
+                weak = identifier_service.kinds_without_reliable_reading(document_identifiers)
+                weak_bands = [band for band in bands if weak & set(band["kinds"])]
+                if weak_bands:
+                    scale = identifier_service.ESCALATION_SCALE
+                    escalated = [
+                        item for item in identifier_service.extract_value_bands(
+                            weak_bands,
+                            OcrReader(language="por").read_value_bands(source, weak_bands, scale=scale),
+                            scale=scale,
+                        )
+                        if item["kind"] in weak
+                    ]
+                    document_identifiers.extend(identifier_service.annotate_region_conflicts(
+                        escalated, ocr_text_boxes, document_identifiers,
+                    ))
             document_identifiers = identifier_service.reconcile(document_identifiers)
             printed_numeric_lines = (
                 PrintedNumericLineReader()
@@ -219,7 +248,8 @@ class AnalysisContextBuilder:
             numeric_line_validations = [
                 numeric_line_validator
                 .validate(
-                    line
+                    line,
+                    reference_barcodes=barcodes,
                 )
                 for line
                 in printed_numeric_lines

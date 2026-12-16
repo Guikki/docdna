@@ -4,6 +4,7 @@ from hashlib import sha256
 from math import isfinite
 
 from typing import Any
+from uuid import UUID
 
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
@@ -32,6 +33,7 @@ from app.domain.services.batch_finding_aggregation_service import (
     BatchFindingAggregationService,
 )
 from app.domain.services.document_identifier_service import DocumentIdentifierService
+from app.domain.services.laudo_sheets_builder import LaudoSheetsBuilder
 from app.frontend.exports.batch_export_view_builder import (
     BatchExportViewBuilder,
 )
@@ -48,19 +50,21 @@ from app.frontend.view_models.analysis_view_builder import (
 
 class BatchExcelExportService:
 
-    SUMMARY_SHEET_NAME = "00 - Resumo"
-    TRIAGE_SHEET_NAME = "00 - Resumo"  # Triagem integrada ao resumo
-    DOCUMENTS_SHEET_NAME = "01 - Documentos"
-    FINDINGS_SHEET_NAME = "02 - Achados por tipo"
-    EVIDENCES_SHEET_NAME = "03 - Evidências"
-    FINANCIAL_SHEET_NAME = "04 - Financeiro"
-    FINANCIAL_RECONCILIATION_SHEET_NAME = "04 - Financeiro"  # Reconciliação integrada
-    PROMPT_INJECTION_SHEET_NAME = "05 - Prompt Injection"
-    CONCEALMENT_SHEET_NAME = "06 - Ocultação visual"
-    LOCATIONS_SHEET_NAME = "07 - Localizações"
-    COMPARISONS_SHEET_NAME = "08 - Comparações"
-    TECHNICAL_DATA_SHEET_NAME = "09 - Dados técnicos"
-    IMAGES_SHEET_NAME = "10 - Imagens"
+    # Etapa 7 (D3): as abas 01–06 seguem o padrão do laudo
+    # (LaudoSheetsBuilder); as abas técnicas foram renumeradas para 07+.
+    SUMMARY_SHEET_NAME = "07 - Resumo técnico"
+    TRIAGE_SHEET_NAME = "07 - Resumo técnico"  # Triagem integrada ao resumo
+    DOCUMENTS_SHEET_NAME = "08 - Documentos"
+    FINDINGS_SHEET_NAME = "09 - Achados por tipo"
+    EVIDENCES_SHEET_NAME = "10 - Evidências"
+    FINANCIAL_SHEET_NAME = "11 - Financeiro"
+    FINANCIAL_RECONCILIATION_SHEET_NAME = "11 - Financeiro"  # Reconciliação integrada
+    PROMPT_INJECTION_SHEET_NAME = "12 - Prompt Injection"
+    CONCEALMENT_SHEET_NAME = "13 - Ocultação visual"
+    LOCATIONS_SHEET_NAME = "14 - Localizações"
+    COMPARISONS_SHEET_NAME = "15 - Comparações"
+    TECHNICAL_DATA_SHEET_NAME = "16 - Dados técnicos"
+    IMAGES_SHEET_NAME = "17 - Imagens"
     # Caracteres de controle que não podem ser gravados
     # diretamente em células de arquivos XLSX/XML.
     #
@@ -331,8 +335,22 @@ class BatchExcelExportService:
             triage_records=triage_records,
         )
 
+        # Etapa 7: abas 01–06 no padrão do laudo, à frente das técnicas.
+        # Leem só resultados já produzidos (inclusive a convergência do lote).
+        exported_laudo = LaudoSheetsBuilder().build(
+            workbook,
+            analyses=self._batch_analyses(batch),
+            cross_findings=cross_validation_result.findings,
+            identifier_comparisons=getattr(
+                self._cross_validation_service, "identifier_comparisons", []
+            ),
+            batch_conclusion=getattr(
+                self._cross_validation_service, "batch_conclusion", None
+            ),
+        )
+
         # Os motivos e os registros de triagem ficam acessíveis no resumo.
-        # A aba "01 - Documentos" também conserva a triagem por documento.
+        # A aba de documentos (técnica) também conserva a triagem por documento.
         self._append_triage_to_summary(
             worksheet=summary_sheet,
             records=triage_records,
@@ -369,6 +387,7 @@ class BatchExcelExportService:
                 exported_technical_data
             ),
             "exported_images": exported_images,
+            "exported_laudo": exported_laudo,
             "message": (
                 "Relatório do lote "
                 "exportado com sucesso."
@@ -790,6 +809,22 @@ class BatchExcelExportService:
                 "Identificadores cadastrais com transposição adjacente; "
                 "requer verificação visual"
             ),
+            # Etapa 4: quase igualdade entre tipos e no mesmo documento.
+            "DOCUMENT_IDENTIFIER_NEAR_MATCH": (
+                "Identificadores quase iguais (poucas posições diferentes)"
+            ),
+            "DOCUMENT_IDENTIFIER_SAME_DIGITS": (
+                "Identificadores com os mesmos algarismos rearranjados"
+            ),
+            "DOCUMENT_IDENTIFIER_SHARED_PREFIX": (
+                "Identificadores distintos com prefixo longo comum"
+            ),
+            "PIX_DYNAMIC_REUSED": (
+                "Mesmo Pix dinâmico (mesma cobrança) em documentos distintos"
+            ),
+            "TEMPLATE_FAMILY": (
+                "Família de modelo: documentos ligados por artefatos compartilhados"
+            ),
         }
         ids_to_analysis: dict[str, str] = {}
         unique_names: dict[str, str | None] = {}
@@ -893,9 +928,10 @@ class BatchExcelExportService:
             if contextual_count:
                 reasons.append(
                     f"{contextual_count} achado(s) contextual(is) de estrutura inválida "
-                    "em linha de pagamento (ver 03 - Evidências). Este achado "
-                    "não equivale ao status INVALID do validador estrito; "
-                    "a contagem de validações inválidas considera apenas esse status."
+                    f"em linha de pagamento (ver {self.EVIDENCES_SHEET_NAME}). O achado aplica a "
+                    "mesma regra FEBRABAN do validador; quando a sequência só é "
+                    "reconhecível como linha de pagamento pelo contexto (rótulo ou ITF "
+                    "adjacente), a validação isolada permanece inconclusiva."
                 )
             observed_kinds = {
                 item.get("kind") for item in export_view.get("identifier_observations", [])
@@ -916,11 +952,20 @@ class BatchExcelExportService:
                 names = sorted({str(f.get("label") or "") for f in matching})
                 reasons.append(
                     f"{len(matching)} coincidência(s) de campo(s) cadastrais: "
-                    f"{', '.join(names)} (ver 08 - Comparações; verificação humana pendente)"
+                    f"{', '.join(names)} (ver {self.COMPARISONS_SHEET_NAME}; verificação humana pendente)"
                 )
             reconciled = reconciliations_by_id.get(analysis_id, {})
             reconciliation_status = reconciled.get("status")
-            if reconciliation_status == "REVIEW_REQUIRED":
+            printed_amount_findings = [
+                f for f in export_view.get("printed_amount_findings", [])
+                if str(f.get("analysis_id") or "") == analysis_id
+            ]
+            if printed_amount_findings:
+                reasons.append(
+                    "Total impresso diverge dos valores codificados no código de barras "
+                    f"e/ou no QR Code Pix, ambos com integridade conferida (ver {self.EVIDENCES_SHEET_NAME})"
+                )
+            elif reconciliation_status == "REVIEW_REQUIRED":
                 reasons.append(
                     "Diferença observada entre valores ITF e Pix na mesma "
                     "página; vínculo entre os meios de pagamento e a mesma "
@@ -949,7 +994,7 @@ class BatchExcelExportService:
                 )
             if observed_mismatch_count:
                 reasons.append(
-                    f"{observed_mismatch_count} incompatibilidade(s) observada(s) linha × ITF (ver 04 - Financeiro)"
+                    f"{observed_mismatch_count} incompatibilidade(s) observada(s) linha × ITF (ver {self.FINANCIAL_SHEET_NAME})"
                 )
 
             if not analysis_id or not exported:
@@ -1155,7 +1200,8 @@ class BatchExcelExportService:
         # mas nunca altera a classificação individual (CLEAR/ATTENTION/ALERT).
         identifier_matches_by_id: dict[str, list[dict[str, Any]]] = {}
         for item in export_view.get("identifier_comparisons", []):
-            if not isinstance(item, dict):
+            if not isinstance(item, dict) or item.get("reinforcement"):
+                # Reforço dentro da família não é apontamento comparativo próprio.
                 continue
             for participant in item.get("participants", []) or []:
                 if not isinstance(participant, dict):
@@ -2868,6 +2914,7 @@ class BatchExcelExportService:
                 self._extract_comparison_document_names(
                     metadata
                 )
+                or self._names_from_ids(evidence.document_ids)
             )
 
             numeric_lines_by_document = (
@@ -2911,7 +2958,11 @@ class BatchExcelExportService:
             if not isinstance(item, dict):
                 continue
             participants = item.get("participants") or []
-            names = [str(p.get("filename") or "") for p in participants]
+            names = [
+                str(p.get("filename") or "")
+                or self._names_from_ids([p.get("analysis_id")])[0]
+                for p in participants if p.get("filename") or p.get("analysis_id")
+            ]
             provenances = [
                 f"{p.get('filename')}: pág. {p.get('page_number') or '?'} "
                 f"({p.get('source') or '?'})"
@@ -2925,8 +2976,10 @@ class BatchExcelExportService:
                 None, None,
                 item.get("document_count"),
                 self._safe_financial_excel_text(" | ".join(names)),
-                None, "DocumentIdentifierService (observacional)",
-                self._safe_financial_excel_text(item.get("kind")),
+                None, item.get("detector") or "DocumentIdentifierService (observacional)",
+                self._safe_financial_excel_text(
+                    " × ".join(item.get("kinds") or []) or item.get("kind")
+                ),
                 self._safe_financial_excel_text(item.get("value")),
                 self._safe_financial_excel_text(
                     item.get("other_value") or item.get("relation")
@@ -3073,6 +3126,30 @@ class BatchExcelExportService:
         return "\n\n".join(
             formatted_documents
         )
+
+    def _batch_analyses(self, batch: Batch) -> list[dict[str, Any]]:
+        analyses = []
+        for document in batch.documents:
+            analysis = self._get_analysis(document.analysis_id)
+            if isinstance(analysis, dict):
+                analyses.append(analysis)
+        return analyses
+
+    def _names_from_ids(self, document_ids) -> list[str]:
+        """Nome do arquivo a partir do id da análise (Documentos envolvidos)."""
+        names = []
+        for document_id in document_ids or []:
+            analysis = None
+            try:
+                analysis = self._get_analysis(
+                    document_id if isinstance(document_id, UUID) else UUID(str(document_id))
+                )
+            except (ValueError, TypeError):
+                analysis = None
+            names.append(
+                str((analysis or {}).get("original_filename") or document_id)
+            )
+        return names
 
     def _get_analysis(
         self,

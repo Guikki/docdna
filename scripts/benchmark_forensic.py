@@ -50,9 +50,14 @@ def _fixture(case, seed):
     )
 
 
+# Achado localizado linha × ITF, observado ou confirmado.
+LOCALIZED_DIVERGENCE = frozenset({"mismatch", "observed_mismatch"})
+
+
 def run_benchmark(variants=16):
     cases = {
-        "linked_caption": "observed_mismatch",
+        # Leitura integral + ITF íntegro + distância ≥ 1: divergência confirmada (Etapa 1).
+        "linked_caption": "mismatch",
         "invalid_dv": "inconclusive",
         "different_page": "inconclusive",
         "weak_ocr": "inconclusive",
@@ -71,7 +76,7 @@ def run_benchmark(variants=16):
             [result] = detector.compare(_fixture(name, seed))
             actual = result.status.value
             predictions[actual] += 1
-            confusion[expected == "observed_mismatch", actual == "observed_mismatch"] += 1
+            confusion[expected in LOCALIZED_DIVERGENCE, actual in LOCALIZED_DIVERGENCE] += 1
             if actual != expected:
                 incorrect.append({"fixture": name, "variant": seed, "expected": expected, "actual": actual})
     elapsed = perf_counter() - started

@@ -5,7 +5,7 @@ from typing import Any
 
 import pymupdf
 import pytesseract
-from PIL import Image
+from PIL import Image, ImageOps
 from pytesseract import Output
 
 from app.config.settings import settings
@@ -110,6 +110,75 @@ class OcrReader(BaseReader):
                         region_bounds=tuple(request["bounds_ocr_pixels"]),
                     ))
         return boxes
+
+    # Etapa 3 (D7, D10): releitura só da faixa de valores, sem fio nem rótulo.
+    VALUE_BAND_SCALE = 4
+    VALUE_BAND_BORDER = 20
+    VALUE_BAND_CONFIG = "--psm 6 -c tessedit_char_whitelist=0123456789-/"
+
+    def read_value_bands(self, source: str, bands: list[dict], *, scale: int | None = None) -> list[OcrTextBox]:
+        """OCR de faixas de valores (escala 4× por padrão, cinza com autocontraste, só dígitos).
+
+        Devolve caixas na escala OCR original (2×), marcadas com ``region_bounds``.
+        """
+        boxes = []
+        scale, border = scale or self.VALUE_BAND_SCALE, self.VALUE_BAND_BORDER
+        with pymupdf.open(source) as document:
+            for request in bands[:4]:
+                page_number = request["page_number"]
+                if type(page_number) is not int or not 1 <= page_number <= len(document):
+                    continue
+                page = document[page_number-1]
+                if page.rotation:
+                    continue
+                clip = pymupdf.Rect(*(v / 2 for v in request["bounds_ocr_pixels"])) & page.rect
+                if clip.is_empty or clip.is_infinite:
+                    continue
+                pixmap = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), clip=clip, alpha=False)
+                image = Image.frombytes("RGB", (pixmap.width, pixmap.height), pixmap.samples)
+                image = ImageOps.expand(ImageOps.autocontrast(ImageOps.grayscale(image)), border=border, fill=255)
+                data = pytesseract.image_to_data(
+                    image, lang=self.language, config=self.VALUE_BAND_CONFIG, output_type=Output.DICT,
+                )
+                ratio = scale / 2
+                for box in self._build_text_boxes(data, page_number):
+                    boxes.append(replace(
+                        box,
+                        left=round((pixmap.x + box.left - border) / ratio),
+                        top=round((pixmap.y + box.top - border) / ratio),
+                        width=round(box.width / ratio), height=round(box.height / ratio),
+                        region_bounds=tuple(request["bounds_ocr_pixels"]),
+                    ))
+        return boxes
+
+    LINE_SCALE = 6
+
+    def read_line(self, source: str, page_number: int, bounds_ocr_pixels, charset: str | None = None,
+                  *, scale: int | None = None) -> list[OcrTextBox]:
+        """Relê UMA linha (psm 7, cinza com autocontraste, alfabeto opcional); caixas em 2×."""
+        scale, border = scale or self.LINE_SCALE, self.VALUE_BAND_BORDER
+        with pymupdf.open(source) as document:
+            if type(page_number) is not int or not 1 <= page_number <= len(document):
+                return []
+            page = document[page_number-1]
+            if page.rotation:
+                return []
+            clip = pymupdf.Rect(*(v / 2 for v in bounds_ocr_pixels)) & page.rect
+            if clip.is_empty or clip.is_infinite:
+                return []
+            pixmap = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), clip=clip, alpha=False)
+            image = Image.frombytes("RGB", (pixmap.width, pixmap.height), pixmap.samples)
+            image = ImageOps.expand(ImageOps.autocontrast(ImageOps.grayscale(image)), border=border, fill=255)
+            config = "--psm 7" + (f" -c tessedit_char_whitelist={charset}" if charset else "")
+            data = pytesseract.image_to_data(image, lang=self.language, config=config, output_type=Output.DICT)
+            ratio = scale / 2
+            return [
+                replace(box, left=round((pixmap.x + box.left - border) / ratio),
+                        top=round((pixmap.y + box.top - border) / ratio),
+                        width=round(box.width / ratio), height=round(box.height / ratio),
+                        region_bounds=tuple(bounds_ocr_pixels))
+                for box in self._build_text_boxes(data, page_number)
+            ]
 
     def _render_page(
         self,

@@ -8,6 +8,7 @@ from collections import Counter
 from contextlib import ExitStack
 from dataclasses import asdict
 from hashlib import sha256
+import re
 import json
 from pathlib import Path
 from uuid import UUID
@@ -22,6 +23,14 @@ from app.domain.services.batch_processor import BatchProcessor
 from app.domain.services.batch_excel_export_service import BatchExcelExportService
 from app.infrastructure.repositories.analysis_memory_repository import AnalysisMemoryRepository
 
+
+
+def _sheet(book, suffix: str):
+    """Aba pelo nome sem o prefixo numérico: lê exportações antes e depois da renumeração (Etapa 7)."""
+    for name in book.sheetnames:
+        if re.sub(r"^\d+\s*-\s*", "", name) == suffix:
+            return book[name]
+    raise KeyError(f"Worksheet {suffix} does not exist.")
 
 def workbook_metrics(path):
     book = load_workbook(path, read_only=True, data_only=True)
@@ -57,7 +66,7 @@ def main():
     hashes = {str(p): sha256(p.read_bytes()).hexdigest() for p in protected}
     book = load_workbook(args.workbook, read_only=True, data_only=True)
     try:
-        rows = list(book["01 - Documentos"].values)[1:]
+        rows = list(_sheet(book, "Documentos").values)[1:]
     finally:
         book.close()
     manifest = {"baseline_hashes": hashes, "baseline_metrics": workbook_metrics(args.workbook),

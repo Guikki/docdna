@@ -37,6 +37,9 @@
             <p class="investigation-header__summary">
                 {{ investigation.summary }}
             </p>
+            {% if analysis.id %}
+            <a href="/analyses/{{ analysis.id }}/case-audit/DOCDNA_CASE_AUDIT.html">Abrir dossiê forense</a>
+            {% endif %}
 
         </div>
 

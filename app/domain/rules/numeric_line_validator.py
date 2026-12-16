@@ -1,25 +1,48 @@
+from __future__ import annotations
+
+from typing import Iterable
+
 from app.domain.models.numeric_line_validation import (
     NumericLineType,
     NumericLineValidation,
     NumericLineValidationStatus,
+    NumericLineViolation as Violation,
 )
 from app.domain.models.printed_numeric_line import PrintedNumericLine
-from app.domain.rules.numeric_line_converter import NumericLineConverter
+from app.domain.rules import febraban
+
+_MODULE_LABEL = {"modulo_10": "módulo 10", "modulo_11": "módulo 11"}
 
 
 class NumericLineValidator:
+    """Validação determinística de linhas digitáveis.
+
+    Regra violada ⇒ INVALID, com a lista de violações. INCONCLUSIVE fica
+    restrito a sequências cuja estrutura não é reconhecível (comprimento fora
+    do padrão, ou 48 dígitos sem prefixo 8 e sem a inscrição em 4 blocos).
+    """
 
     @staticmethod
     def has_collection_header(content: str) -> bool:
         return (
             len(content) >= 3 and content.isascii() and content.isdecimal()
-            and content[0] == "8" and content[1] in "12345679"
+            and content[0] == "8" and content[1] in febraban.SEGMENTS
         )
 
     def validate(
         self,
         line: PrintedNumericLine,
+        *,
+        reference_barcodes: Iterable | None = None,
+        payment_context: bool = False,
     ) -> NumericLineValidation:
+        """Valida a linha.
+
+        ``payment_context`` indica que o contexto visual (rótulo de pagamento ou
+        ITF adjacente) já estabeleceu que a sequência é a linha de pagamento;
+        nesse caso 48 dígitos são avaliados como arrecadação mesmo sem o
+        prefixo 8 ou a inscrição em 4 blocos.
+        """
         content = line.normalized_content
         digit_count = len(content)
 
@@ -37,8 +60,13 @@ class NumericLineValidator:
         if digit_count == 47:
             return self._validate_bank_slip(line)
 
-        if digit_count == 48 and content.startswith("8"):
-            return self._validate_collection_line(line)
+        if digit_count == 48 and (
+            payment_context or content.startswith("8")
+            or febraban.has_four_block_shape(getattr(line, "raw_content", ""))
+        ):
+            return self._validate_collection_line(
+                line, self.reference_collection_barcode(reference_barcodes),
+            )
 
         return NumericLineValidation(
             line_index=line.line_index,
@@ -50,26 +78,30 @@ class NumericLineValidator:
             valid_check_digits=0,
             total_check_digits=0,
             message=(
-                "A sequência de 48 dígitos não inicia com 8, "
-                "prefixo do formato de arrecadação reconhecido."
+                "A sequência de 48 dígitos não inicia com 8 e não foi impressa "
+                "em quatro blocos de 12 dígitos; estrutura de linha não reconhecida."
                 if digit_count == 48 else
                 f"Comprimento de {digit_count} dígitos fora dos formatos "
                 "reconhecidos de 47 ou 48 dígitos."
             ),
         )
 
+    @staticmethod
+    def reference_collection_barcode(barcodes: Iterable | None) -> febraban.CollectionBarcode | None:
+        """Único ITF de arrecadação com DV geral íntegro no documento, se houver."""
+        decoded = {}
+        for barcode in barcodes or ():
+            fmt = "".join(c for c in str(getattr(barcode, "format", "")).upper() if c.isalnum())
+            if fmt not in {"ITF", "INTERLEAVED2OF5", "I2OF5"}:
+                continue
+            item = febraban.decompose_barcode(str(getattr(barcode, "content", "") or ""))
+            if item is not None and item.general_dv_ok:
+                decoded[item.content] = item
+        return next(iter(decoded.values())) if len(decoded) == 1 else None
+
     def collection_line_from_barcode(self, content: str) -> str | None:
         """Reconstrói os quatro blocos de um código de arrecadação com DV geral íntegro."""
-        if (
-            len(content) != 44 or not self.has_collection_header(content)
-            or content[2] not in "6789"
-        ):
-            return None
-        calculator = self._modulo_10 if content[2] in "67" else self._modulo_11_collection
-        if calculator(content[:3] + content[4:]) != int(content[3]):
-            return None
-        blocks = [content[start:start + 11] for start in range(0, 44, 11)]
-        return "".join(block + str(calculator(block)) for block in blocks)
+        return febraban.derive_line(content)
 
     def _validate_bank_slip(
         self,
@@ -111,129 +143,110 @@ class NumericLineValidator:
                     "dígitos verificadores dos campos são inválidos."
                 )
             ),
+            violations=(
+                () if status == NumericLineValidationStatus.VALID
+                else (Violation.BLOCK_CHECK_DIGITS.value,)
+            ),
         )
 
     def _validate_collection_line(
         self,
         line: PrintedNumericLine,
+        reference: febraban.CollectionBarcode | None,
     ) -> NumericLineValidation:
         content = line.normalized_content
-        reference_digit = content[2]
+        violations: list[Violation] = []
+        reasons: list[str] = []
 
-        if not self.has_collection_header(content):
-            return NumericLineValidation(
-                line_index=line.line_index,
-                normalized_content=content,
-                line_type=NumericLineType.COLLECTION,
-                status=NumericLineValidationStatus.INCONCLUSIVE,
-                digit_count=48,
-                validation_method=None,
-                valid_check_digits=0,
-                total_check_digits=0,
-                message="O cabeçalho de arrecadação contém um segmento ou caracteres não reconhecidos.",
+        if content[0] != "8":
+            violations.append(Violation.FIRST_DIGIT_NOT_8)
+            reasons.append(
+                f'Começa com "{content[0]}", mas toda linha digitável de conta de '
+                'consumo começa com "8".'
             )
-
-        if reference_digit in {"6", "7"}:
-            validation_method = "modulo_10"
-            calculator = self._modulo_10
-        elif reference_digit in {"8", "9"}:
-            validation_method = "modulo_11_collection"
-            calculator = self._modulo_11_collection
         else:
-            return NumericLineValidation(
-                line_index=line.line_index,
-                normalized_content=content,
-                line_type=NumericLineType.COLLECTION,
-                status=NumericLineValidationStatus.INCONCLUSIVE,
-                digit_count=48,
-                validation_method=None,
-                valid_check_digits=0,
-                total_check_digits=0,
-                message=(
-                    "A sequência possui 48 dígitos e começa com 8, "
-                    "mas o identificador de referência é desconhecido."
-                ),
+            segment = content[1]
+            if segment not in febraban.SEGMENTS:
+                violations.append(Violation.SEGMENT_INVALID)
+                reasons.append(
+                    f'O segundo dígito ("{segment}") não corresponde a nenhum '
+                    "segmento do padrão FEBRABAN."
+                )
+            elif reference is not None and segment != reference.segment:
+                violations.append(Violation.SEGMENT_MISMATCH_ITF)
+                reasons.append(
+                    f'O segundo dígito ("{segment}") indica '
+                    f"{febraban.SEGMENTS[segment].lower()}, incompatível com o código "
+                    f'de barras (segmento "{reference.segment}", '
+                    f"{(reference.segment_name or '').lower()})."
+                )
+            if content[2] not in febraban.VALUE_IDS:
+                violations.append(Violation.VALUE_ID_INVALID)
+                reasons.append(
+                    f'O terceiro dígito ("{content[2]}") não existe no padrão '
+                    "(valores válidos: 6, 7, 8 ou 9)."
+                )
+
+        by_module = {module: febraban.block_check_digits(content, module)
+                     for module in febraban.MODULES}
+        header_ok = not violations
+        own_module = febraban.module_for_value_id(content[2]) if content[0] == "8" else None
+        # D1: com cabeçalho íntegro vale o módulo da própria linha; senão o do ITF.
+        module = own_module if header_ok else (reference.module if reference else own_module)
+
+        if module is not None:
+            valid_blocks = by_module[module]
+            general_ok = febraban.general_check_digit_ok(content, module)
+            valid_check_digits = valid_blocks + int(general_ok)
+            total_check_digits = 5
+            if valid_blocks < 4:
+                violations.append(Violation.BLOCK_CHECK_DIGITS)
+            if not general_ok:
+                violations.append(Violation.GENERAL_CHECK_DIGIT)
+            if header_ok and violations:
+                reasons.append(
+                    "A sequência possui formato de arrecadação, mas um ou mais "
+                    "dígitos verificadores são inválidos."
+                )
+        else:
+            valid_check_digits = 0
+            total_check_digits = 0
+
+        if not header_ok or (module is not None and by_module[module] < 4):
+            principal = (
+                f"{by_module[module]} de 4 conferem pelo {_MODULE_LABEL[module]}; "
+                if module else ""
             )
-
-        blocks = [
-            content[0:12],
-            content[12:24],
-            content[24:36],
-            content[36:48],
-        ]
-
-        valid_check_digits = 0
-
-        for block in blocks:
-            data = block[:11]
-            check_digit = int(block[11])
-
-            if calculator(data) == check_digit:
-                valid_check_digits += 1
-
-        barcode_data = NumericLineConverter.collection_barcode_data(content)
-        has_general_check_digit = self.collection_line_from_barcode(barcode_data) is not None
-        valid_check_digits += has_general_check_digit
+            reasons.append(
+                f"Dígitos verificadores de bloco: {principal}"
+                f"módulo 10: {by_module['modulo_10']}/4, "
+                f"módulo 11: {by_module['modulo_11']}/4."
+            )
 
         status = (
-            NumericLineValidationStatus.VALID
-            if valid_check_digits == 5
+            NumericLineValidationStatus.VALID if not violations
             else NumericLineValidationStatus.INVALID
         )
-
         return NumericLineValidation(
             line_index=line.line_index,
             normalized_content=content,
             line_type=NumericLineType.COLLECTION,
             status=status,
             digit_count=48,
-            validation_method=validation_method,
+            validation_method=module,
             valid_check_digits=valid_check_digits,
-            total_check_digits=5,
+            total_check_digits=total_check_digits,
             message=(
                 "Linha digitável de arrecadação estruturalmente válida."
                 if status == NumericLineValidationStatus.VALID
-                else (
-                    "A sequência possui formato de arrecadação, mas um "
-                    "ou mais dígitos verificadores são inválidos."
-                )
+                else " ".join(reasons)
             ),
+            violations=tuple(v.value for v in violations),
+            check_digits_by_module=by_module,
         )
 
     def _modulo_10(self, content: str) -> int:
-        total = 0
-        multiplier = 2
-
-        for digit_character in reversed(content):
-            result = int(digit_character) * multiplier
-
-            if result > 9:
-                result = (result // 10) + (result % 10)
-
-            total += result
-            multiplier = 1 if multiplier == 2 else 2
-
-        remainder = total % 10
-
-        return 0 if remainder == 0 else 10 - remainder
+        return febraban.modulo_10(content)
 
     def _modulo_11_collection(self, content: str) -> int:
-        total = 0
-        multiplier = 2
-
-        for digit_character in reversed(content):
-            total += int(digit_character) * multiplier
-            multiplier += 1
-
-            if multiplier > 9:
-                multiplier = 2
-
-        remainder = total % 11
-
-        if remainder in {0, 1}:
-            return 0
-
-        if remainder == 10:
-            return 1
-
-        return 11 - remainder
+        return febraban.modulo_11_collection(content)

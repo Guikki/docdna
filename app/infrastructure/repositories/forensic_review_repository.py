@@ -35,6 +35,19 @@ class ForensicReviewRepository:
                 )
             """)
             db.execute("CREATE INDEX IF NOT EXISTS reviews_analysis ON reviews (analysis_id, sequence)")
+            db.execute("""
+                CREATE TRIGGER IF NOT EXISTS reviews_no_update BEFORE UPDATE ON reviews
+                BEGIN SELECT RAISE(ABORT, 'review records are append-only'); END
+            """)
+            db.execute("""
+                CREATE TRIGGER IF NOT EXISTS reviews_no_delete BEFORE DELETE ON reviews
+                BEGIN SELECT RAISE(ABORT, 'review records are append-only'); END
+            """)
+            db.execute("""
+                CREATE TRIGGER IF NOT EXISTS reviews_no_replace BEFORE INSERT ON reviews
+                WHEN EXISTS (SELECT 1 FROM reviews WHERE sequence = NEW.sequence)
+                BEGIN SELECT RAISE(ABORT, 'review records are append-only'); END
+            """)
             yield db
 
     def append(self, analysis_id, decision, target):

@@ -1,4 +1,5 @@
 from datetime import datetime
+from pathlib import Path
 from dataclasses import replace
 from uuid import uuid4
 
@@ -19,6 +20,15 @@ from app.domain.detectors.barcode_presence_detector import (
 )
 from app.domain.models.document import Document
 from app.domain.models.analysis_context import AnalysisContext
+from app.domain.services.payment_instrument_service import PaymentInstrumentService
+from app.domain.services.invoice_field_extractor import InvoiceFieldExtractor
+from app.domain.services.fabrication_signal_service import FabricationSignalService
+from app.domain.services.context_coherence_service import ContextCoherenceService
+from app.domain.services.provenance_extractor import ProvenanceExtractor
+from app.domain.services.convergence_engine import ConvergenceEngine
+from app.domain.services.conclusion_writer import ConclusionWriter
+from app.domain.readers.ocr_reader import OcrReader
+from app.domain.readers.barcode_reader import BarcodeReader
 from app.domain.services.financial_reconciliation_service import (
     FinancialReconciliationService,
 )
@@ -42,6 +52,7 @@ from app.observability.performance_timer import (
     PerformanceTimer,
 )
 from app.utils.hash_utils import calculate_sha256
+from app.config.runtime_identity import analysis_runtime_identity
 
 
 class UploadDocumentUseCase:
@@ -192,8 +203,8 @@ class UploadDocumentUseCase:
             )
 
         # CF-QA 002.2: reconciliação observacional e conservadora.
-        # Não altera a política de risco nem cria Evidence automaticamente.
-        # O resultado é preservado na análise individual para futura triagem.
+        # O resultado é preservado na análise; o achado de valor (Etapa 2) é
+        # derivado dele pelo PaymentInstrumentService, logo abaixo.
         with timer.measure(
             "financial_reconciliation"
         ):
@@ -207,6 +218,15 @@ class UploadDocumentUseCase:
                 )
             )
 
+        # Etapa 2: ITF e Pix decompostos; total impresso × valores codificados.
+        payment_instrument_service = PaymentInstrumentService()
+        payment_instruments = payment_instrument_service.decompose(
+            analysis_context.barcodes, region_reader=self._barcode_region_reader(saved_path),
+        )
+        amount_divergence_evidences = payment_instrument_service.amount_divergence_evidences(
+            financial_reconciliation, sha256=getattr(analysis_context, "sha256", None),
+        )
+
         # CF-QA 003.6: somente observações etiquetadas nos textos já lidos.
         # Não modifica o score individual e não executa OCR adicional.
         document_identifiers = getattr(analysis_context, "document_identifiers", None)
@@ -218,6 +238,34 @@ class UploadDocumentUseCase:
                 ocr=analysis_context.ocr,
                 normalized_document=analysis_context.normalized_document,
             ))
+
+        # Etapa 3: campos cadastrais (titular, endereço, loja, telefone, I.E.,
+        # ciclo), cada um com página, caixa, fonte e confiança. A releitura
+        # local só ocorre para campos de baixa confiança, e só em PDF.
+        with timer.measure("invoice_fields"):
+            invoice_fields = InvoiceFieldExtractor(
+                line_reader=self._line_reader(saved_path),
+            ).extract(
+                ocr_text_boxes=getattr(analysis_context, "ocr_text_boxes", ()) or (),
+                native_text=analysis_context.native_text,
+            )
+
+        # Etapa 4: sinais estatísticos de numeração fabricada (probabilidade
+        # calculada no código), com página e caixa da leitura que os sustenta.
+        fabrication_signals = FabricationSignalService().build(
+            barcode_line_comparisons=barcode_line_comparisons,
+            numeric_line_locations=getattr(analysis_context, "numeric_line_locations", ()) or (),
+            document_identifiers=document_identifiers or (),
+        )
+
+        # Etapa 5: coerência entre campos confirmados e proveniência processual.
+        context_findings = ContextCoherenceService().check(invoice_fields)
+        provenance = ProvenanceExtractor().extract(
+            filename=getattr(document, "original_filename", None),
+            pdf_info=getattr(analysis_context, "pdf_info", None),
+            native_text=getattr(analysis_context, "native_text", None),
+            ocr_text=getattr(analysis_context, "ocr", None),
+        )
 
         # CF-QA 003.9.2: custo controlado em lotes grandes. Apenas PDFs
         # cujo texto nativo normalizado contenha fonte QR ou bits candidatos
@@ -296,6 +344,7 @@ class UploadDocumentUseCase:
         evidences = [
             *barcode_presence_evidences,
             *barcode_comparison_evidences,
+            *amount_divergence_evidences,
         ]
 
         performance = self._merge_performance_reports(
@@ -311,7 +360,8 @@ class UploadDocumentUseCase:
             ),
         )
 
-        return {
+        analysis = {
+            "analysis_runtime": analysis_runtime_identity(),
             "id": (
                 document.id
             ),
@@ -420,11 +470,24 @@ class UploadDocumentUseCase:
             # Campos e proveniência persistidos para comparação futura no lote.
             "document_identifiers": document_identifiers,
 
+            # Etapa 4: sinais estatísticos (indício técnico, não regra determinística).
+            "fabrication_signals": fabrication_signals,
+
+            # Etapa 5: coerência de contexto e proveniência (D5).
+            "context_findings": context_findings,
+            "provenance": provenance,
+
             "financial_reconciliation": (
                 self._serialize_financial_reconciliation(
                     financial_reconciliation
                 )
             ),
+
+            # Etapa 2: decomposição posição a posição, com origem de cada leitura.
+            "payment_instruments": payment_instruments,
+
+            # Etapa 3: campos cadastrais com rastreabilidade por campo.
+            "invoice_fields": invoice_fields,
 
             # Não significa QR oculto ou equivalência de payload.
             # Registros observacionais independentes do score analítico.
@@ -452,6 +515,32 @@ class UploadDocumentUseCase:
                 "com sucesso."
             ),
         }
+
+        # Etapa 6: relevância provisória só com os indícios do próprio
+        # documento; o cruzamento do lote a recalcula com escopo "lote".
+        convergence = ConvergenceEngine().evaluate(analysis, scope="documento")
+        analysis.update(
+            relevance=convergence["relevance"], convergence=convergence,
+            conclusion=ConclusionWriter().document(analysis, convergence),
+        )
+        return analysis
+
+    @staticmethod
+    def _barcode_region_reader(saved_path):
+        path = Path(str(saved_path)) if saved_path else None
+        if path is None or path.suffix.lower() != ".pdf" or not path.exists():
+            return None
+        reader = BarcodeReader()
+        return lambda page, bounds: reader.reread_region(str(path), page, bounds)
+
+    @staticmethod
+    def _line_reader(saved_path):
+        path = Path(str(saved_path)) if saved_path else None
+        if path is None or path.suffix.lower() != ".pdf" or not path.exists():
+            return None
+        reader = OcrReader(language="por")
+        return lambda page, bounds, charset=None, scale=None: reader.read_line(
+            str(path), page, bounds, charset, scale=scale)
 
     @staticmethod
     def _has_qr_structural_candidates(normalized_document) -> bool:

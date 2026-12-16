@@ -67,3 +67,8 @@ storage/fingerprints/
 
 # Extracted data
 storage/extracted/
+# Benchmark: insumos com dados pessoais reais (PDFs juntados, laudo confidencial,
+# planilhas exportadas). Ficam só na máquina local; o golden test é pulado sem eles.
+benchmark/**/*.pdf
+benchmark/*.pdf
+benchmark/*.xlsx

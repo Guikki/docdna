@@ -3,14 +3,17 @@ from textwrap import wrap
 import pymupdf
 
 
-def render_forensic_report(graph, reviews, *, graph_sha256=None):
+def render_forensic_report(graph, reviews, *, graph_sha256=None, render_crop=None):
     document = graph["nodes"][0]["data"]
+    runtime = document.get("analysis_runtime") or {}
     entries = [
         "DocDNA | Relatório de evidências financeiras",
         f"Documento: {document['filename']}",
         f"SHA-256: {document['sha256'] or 'indisponível'}",
         f"Análise: {graph['document_id']}",
         f"SHA-256 do grafo: {graph_sha256 or 'indisponível'}",
+        f"SHA-256 do backend: {runtime.get('backend_source_sha256') or 'indisponível'}",
+        f"Git HEAD na análise: {runtime.get('git_head') or 'indisponível'}",
         "",
         "Resultados determinísticos",
     ]
@@ -44,7 +47,7 @@ def render_forensic_report(graph, reviews, *, graph_sha256=None):
                      if edge["from"] == node["id"] and edge["type"] == "based_on"]
             if basis:
                 entries.append(f"Comparações que sustentam a decisão: {', '.join(basis)}")
-    entries.extend(["", "Decisões de revisão humana (autor declarado)"])
+    entries.extend(["", "Decisões de revisão humana"])
     if not reviews:
         entries.append("Nenhuma revisão registrada.")
     for review in reviews:
@@ -53,6 +56,8 @@ def render_forensic_report(graph, reviews, *, graph_sha256=None):
             continue
         entries.extend([
             f"{review['recorded_at']} | {review['reviewer']} | {review['decision']}",
+            "Autorização: credencial de revisão" if review.get("authorization") == "reviewer_token"
+            else "Identidade declarada no registro legado",
             f"Registro: {review['id']} | Alvo: {review['target_id']}",
             review["reason"],
         ])
@@ -80,4 +85,29 @@ def render_forensic_report(graph, reviews, *, graph_sha256=None):
                         y = 50
                     page.insert_text((42, y), line, fontsize=10, fontname="cour")
                     y += 13
+        nodes = {node["id"]: node for node in graph["nodes"]}
+        for edge in graph["edges"]:
+            if edge["type"] != "derived_from":
+                continue
+            finding = nodes[edge["from"]]["data"]
+            target = nodes[edge["to"]]["data"]
+            details = target.get("evidence_details")
+            if not details:
+                continue
+            page = pdf.new_page(width=595, height=842)
+            page.insert_text((42, 47), "Anexo visual | Linha impressa e ITF", fontsize=13)
+            reference = (finding.get("evidence_details") or {}).get("reference", "")
+            page.insert_text((42, 66), reference, fontsize=9)
+            page.insert_text((42, 83), f"Página de origem: {details.get('page', 'indeterminada')}", fontsize=10)
+            for region, label, top, height in (
+                ("line", "Linha impressa", 108, 95),
+                ("itf", "ITF", 230, 125),
+                ("overview", "Página original com destaques", 382, 404),
+            ):
+                page.insert_text((42, top), label, fontsize=10)
+                image = render_crop(details, region) if render_crop else None
+                if image:
+                    page.insert_image(pymupdf.Rect(42, top + 7, 553, top + height), stream=image)
+                else:
+                    page.insert_text((42, top + 17), "Imagem indisponível ou fonte não verificável.", fontsize=9)
         return pdf.tobytes()

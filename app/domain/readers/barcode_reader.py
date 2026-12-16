@@ -166,6 +166,47 @@ class BarcodeReader(BaseReader):
 
         return detected
 
+    REREAD_SCALES = (2.0, 4.0)
+    REREAD_MARGIN_PT = 12.0
+
+    def reread_region(self, source: str, page_number: int, bounds_pdf,
+                      scales: tuple[float, ...] | None = None) -> list[dict]:
+        """Relê o recorte de um símbolo já localizado em outras escalas.
+
+        Leituras independentes da passagem principal (3×), registradas com
+        escala, página, recorte e conteúdo; não alteram ``read``.
+        """
+        reads: list[dict] = []
+        if not bounds_pdf:
+            return reads
+        x, y, width, height = (float(v) for v in bounds_pdf)
+        margin = self.REREAD_MARGIN_PT
+        with pymupdf.open(source) as document:
+            if type(page_number) is not int or not 1 <= page_number <= len(document):
+                return reads
+            page = document[page_number - 1]
+            clip = pymupdf.Rect(x - margin, y - margin, x + width + margin, y + height + margin) & page.rect
+            if clip.is_empty:
+                return reads
+            for scale in scales or self.REREAD_SCALES:
+                pixmap = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), clip=clip, alpha=False)
+                image = Image.frombytes("RGB", (pixmap.width, pixmap.height), pixmap.samples)
+                try:
+                    results = zxingcpp.read_barcodes(image)
+                except (ValueError, TypeError, RuntimeError, OSError):
+                    results = []
+                for result in results:
+                    content = str(getattr(result, "text", "") or "").strip()
+                    if content:
+                        reads.append({
+                            "scale": scale, "page_number": page_number,
+                            "clip_pdf": (round(clip.x0, 1), round(clip.y0, 1),
+                                         round(clip.width, 1), round(clip.height, 1)),
+                            "format": self._format_name(result), "content": content,
+                        })
+                image.close()
+        return reads
+
     def _read_view(
         self,
         view: _ScanView,

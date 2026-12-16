@@ -28,7 +28,9 @@ def visual_observation_key(comparison):
     """Identify one localized line/ITF pair within its analysis, across reading sources."""
     details = getattr(comparison, "evidence_details", None) or {}
     if (
-        comparison.status != BarcodeLineComparisonStatus.OBSERVED_MISMATCH
+        comparison.status not in (
+            BarcodeLineComparisonStatus.OBSERVED_MISMATCH, BarcodeLineComparisonStatus.MISMATCH,
+        )
         or comparison.barcode_index is None
         or not details.get("page") or not details.get("line_bounds_ocr")
         or not details.get("itf_bounds_pdf")
