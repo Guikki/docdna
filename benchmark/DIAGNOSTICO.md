@@ -640,3 +640,31 @@ Conclusão do lote (gerada): "Foram analisados 6 comprovantes; 6 com relevância
 - **Onde aparece:** uma frase na conclusão do lote; uma seção própria na aba 05 ("não conta como indício"), com a justificativa; as linhas na aba 15.
 - **No lote real:** exatamente os 2 pares do laudo 5.2 (conta de Creuza × fatura de Ines/Maria; conta de Creuza × conta de Iara), sem nenhum par a mais. Relevâncias e contagens inalteradas (Creuza: 4 Alta, 2 Média).
 - **Testes:** 4 unitários e 1 golden. Suíte: **2430 passed**. COMPARATIVO atualizado: 97 coincidem, 18 em parte, 13 ausentes, 4 com justificativa.
+
+### Campos cadastrais lidos em sequência ≠ linha digitável (pós-Fase 2)
+
+Problema: na página de investigação, a sequência `38175092647-8 00006184673258 00006184273586 07/2026`
+(débito automático, conta, fatura, mês) aparecia como "Sequência 1", com retângulo vermelho, como a linha
+digitável. A classificação de domínio já estava correta (`concatenated_fields`, validação "não aplicável").
+
+**B — classificação mais robusta (determinística)**
+- Novo sinal independente da confiança dos dígitos: se a faixa visual *imediatamente* acima da sequência
+  traz ≥ 2 rótulos de identificador (Cód. Débito Automático, Nº da Conta, Nº da Fatura; Mês Referência só
+  como complemento), lidos com confiança ≥ 80 (OCR ou texto nativo), a sequência é de campos cadastrais.
+  Proteções: distância ≤ 2 alturas e faixa sem números. Sem a segunda proteção, a linha digitável de
+  Creuza era capturada (os rótulos ficam duas faixas acima dela).
+- Sinais de formato (token com DV "-d" misturado a blocos simples; data MM/AAAA) ficam só como
+  **corroboração** em `format_signals`. Um hífen de DV sozinho não basta: a arrecadação é comumente
+  impressa em 4 blocos "11 dígitos-DV".
+- Medição no lote: as faixas de identificadores de Maria e Ines → 4 rótulos (OCR + texto nativo);
+  Creuza → 2 rótulos; todas as linhas digitáveis (incluindo RJ, Diva, Iara) → nenhum rótulo.
+  Classificação do lote inalterada: os três casos já eram classificados por identificadores confirmados.
+
+**A — apresentação**
+- Imagem anotada: o vermelho fica reservado à linha digitável. Os campos cadastrais recebem um retângulo
+  azul (#1F5FBF) e uma legenda numa faixa no pé da imagem, que não cobre nada impresso e mantém as
+  coordenadas do OCR.
+- Página de investigação: "Localização das sequências" é dividida em "Linha digitável e sequências
+  candidatas" e "Campos cadastrais lidos em sequência (não são linha digitável)", com campo × valor e a
+  base da classificação. A sequência some de "Código de barras e linha digitável" e da revisão forense.
+- Planilha: sem mudança (a aba 14 já rotulava "Observação numérica — campos concatenados").

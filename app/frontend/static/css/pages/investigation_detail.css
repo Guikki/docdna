@@ -543,6 +543,23 @@
     border-left-color: #d97706;
 }
 
+/* Campos cadastrais lidos em sequência: azul, como na imagem anotada;
+   o roxo/vermelho fica reservado à linha digitável. */
+.investigation-location--identifier-fields {
+    border-left-color: #1f5fbf;
+}
+
+.investigation-location--identifier-fields .investigation-location__header span {
+    color: #1f5fbf;
+}
+
+.investigation-location-group-title {
+    margin: 18px 0 10px;
+    color: var(--color-navy);
+    font-size: 0.95rem;
+    font-weight: 750;
+}
+
 .investigation-location__header {
     display: flex;
     justify-content: space-between;

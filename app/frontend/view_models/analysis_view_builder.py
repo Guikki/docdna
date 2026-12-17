@@ -226,8 +226,16 @@ class AnalysisViewBuilder:
             and (details := getattr(comparison, "evidence_details", None))
             and details.get("reference") in finding_references
         }
+        identifier_field_lines = {
+            line.line_index: self._identifier_fields_summary(line)
+            for line in printed_numeric_lines
+            if getattr(line, "contextual_kind", None) == "concatenated_fields"
+        }
         formatted_barcode_line_comparisons = [
             {
+                # Campos cadastrais lidos em sequência não pertencem à seção
+                # "Código de barras e linha digitável".
+                "is_identifier_fields": comparison.line_index in identifier_field_lines,
                 "line_index": (
                     comparison.line_index
                 ),
@@ -319,6 +327,8 @@ class AnalysisViewBuilder:
 
         formatted_numeric_line_locations = [
             {
+                "is_identifier_fields": location.line_index in identifier_field_lines,
+                "identifier_fields": identifier_field_lines.get(location.line_index),
                 "line_index": (
                     location.line_index
                 ),
@@ -1475,6 +1485,27 @@ class AnalysisViewBuilder:
             "validações estruturais estão "
             "disponíveis abaixo."
         )
+
+    _IDENTIFIER_FIELD_LABELS = {
+        "automatic_debit": "Cód. Débito Automático", "account": "Nº da Conta",
+        "customer": "Código do Cliente", "invoice": "Nº da Fatura",
+    }
+
+    def _identifier_fields_summary(self, line) -> dict:
+        """Campos que compõem a sequência concatenada, com a origem da classificação."""
+        metadata = getattr(line, "contextual_metadata", None) or {}
+        fields = [
+            {"label": self._IDENTIFIER_FIELD_LABELS.get(field.get("kind"), field.get("kind")),
+             "value": field.get("formatted_value") or field.get("value")}
+            for field in metadata.get("fields") or [] if isinstance(field, dict)
+        ]
+        label_row = metadata.get("label_row") or {}
+        if label_row:
+            basis = "rótulos impressos logo acima: " + ", ".join(label_row.get("labels") or [])
+        else:
+            basis = "números coincidentes com identificadores lidos nas células rotuladas"
+        return {"fields": fields, "raw_content": getattr(line, "raw_content", None),
+                "basis": basis, "reason": metadata.get("reason")}
 
     def _translate_numeric_line_type(
         self,

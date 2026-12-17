@@ -307,9 +307,16 @@ def forensic_review(request: Request, analysis_id: UUID, finding: str | None = N
     for edge in graph["edges"]:
         if edge["type"] == "compares" and edge["to"] in observations:
             comparison_inputs.setdefault(edge["from"], []).append(observations[edge["to"]])
+    # Campos cadastrais lidos em sequência não são confronto linha × código de barras.
+    identifier_field_lines = {node["data"].get("line_index") for node in graph["nodes"]
+                              if node["type"] == "printed_line"
+                              and node["data"].get("contextual_kind") == "concatenated_fields"}
     comparisons = []
     for node in graph["nodes"]:
         if node["type"] not in {"line_barcode_comparison", "financial_comparison"}:
+            continue
+        if node["type"] == "line_barcode_comparison" and not selected \
+                and node["data"].get("line_index") in identifier_field_lines:
             continue
         if selected and node["id"] != selected[1]["id"]:
             continue

@@ -20,3 +20,6 @@ class NumericLineLocation:
     located: bool
     message: str
     minimum_token_confidence: float | None = None
+    # Natureza da sequência (ex.: "concatenated_fields" = campos cadastrais
+    # lidos em sequência, não linha digitável). Só descreve; não altera validação.
+    contextual_kind: str | None = None

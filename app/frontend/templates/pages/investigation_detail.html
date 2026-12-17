@@ -1611,7 +1611,7 @@
 
                 <div class="investigation-static-list">
 
-                    {% for comparison in analysis.barcode_line_comparisons %}
+                    {% for comparison in analysis.barcode_line_comparisons if not comparison.is_identifier_fields %}
 
                         <article class="investigation-static-item"{% if comparison.evidence_details %} id="{{ comparison.evidence_details.reference }}"{% endif %}>
 
@@ -1687,15 +1687,30 @@
 
             {% if analysis.numeric_line_locations %}
 
+                {% set location_groups = [
+                    ("Linha digitável e sequências candidatas",
+                     analysis.numeric_line_locations | rejectattr("is_identifier_fields") | list),
+                    ("Campos cadastrais lidos em sequência (não são linha digitável)",
+                     analysis.numeric_line_locations | selectattr("is_identifier_fields") | list),
+                ] %}
+
+                {% for group_title, group_locations in location_groups if group_locations %}
+
+                <h3 class="investigation-location-group-title">
+                    {{ group_title }}
+                </h3>
+
                 <div class="investigation-location-list">
 
-                    {% for location in analysis.numeric_line_locations %}
+                    {% for location in group_locations %}
 
                         <article
                             id="numeric-line-location-{{ location.line_index }}"
                             class="
                                 investigation-location
-                                {% if location.located %}
+                                {% if location.is_identifier_fields %}
+                                    investigation-location--identifier-fields
+                                {% elif location.located %}
                                     investigation-location--located
                                 {% else %}
                                     investigation-location--unlocated
@@ -1706,8 +1721,13 @@
                             <header class="investigation-location__header">
 
                                 <strong>
-                                    Sequência
-                                    {{ location.line_index }}
+                                    {% if location.is_identifier_fields %}
+                                        Campos cadastrais
+                                        (sequência {{ location.line_index }})
+                                    {% else %}
+                                        Sequência
+                                        {{ location.line_index }}
+                                    {% endif %}
                                 </strong>
 
                                 <span>
@@ -1723,6 +1743,38 @@
                             <p>
                                 {{ location.message }}
                             </p>
+
+                            {% if location.is_identifier_fields and location.identifier_fields %}
+
+                                <dl
+                                    class="
+                                        investigation-data-table
+                                        investigation-data-table--compact
+                                    "
+                                >
+
+                                    {% for field in location.identifier_fields.fields %}
+                                        <div>
+                                            <dt>{{ field.label }}</dt>
+                                            <dd>{{ field.value }}</dd>
+                                        </div>
+                                    {% endfor %}
+
+                                    {% if not location.identifier_fields.fields %}
+                                        <div>
+                                            <dt>Conteúdo lido</dt>
+                                            <dd>{{ location.identifier_fields.raw_content }}</dd>
+                                        </div>
+                                    {% endif %}
+
+                                    <div>
+                                        <dt>Classificação por</dt>
+                                        <dd>{{ location.identifier_fields.basis }}</dd>
+                                    </div>
+
+                                </dl>
+
+                            {% endif %}
 
                             {% if location.located %}
 
@@ -1812,6 +1864,8 @@
                     {% endfor %}
 
                 </div>
+
+                {% endfor %}
 
             {% else %}
 

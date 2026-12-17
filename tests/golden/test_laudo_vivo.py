@@ -429,3 +429,54 @@ def test_x_quadro_lado_a_lado(workbook):
     )
     assert "INES MILDA KUNTZ" in text and "MARIA CLAUDIA KUGLER" in text
     assert text.count("Idêntico") >= 4
+
+
+# =========================================================================
+# Campos cadastrais lidos em sequência (débito, conta, fatura) ≠ linha digitável
+# =========================================================================
+_IDS_SEQUENCE_DOCS = ("maria", "ines", "creuza")
+
+
+def _identifier_sequences(analysis):
+    return [line for line in analysis.get("printed_numeric_lines") or []
+            if getattr(line, "contextual_kind", None) == "concatenated_fields"]
+
+
+@pytest.mark.parametrize("key", _IDS_SEQUENCE_DOCS)
+def test_k_sequencia_de_identificadores_nao_e_linha_digitavel(golden, key):
+    from PIL import Image
+
+    analysis = golden.analyses[key]
+    [sequence] = _identifier_sequences(analysis)
+    expected = E.BY_KEY[key]
+    assert expected.account in sequence.normalized_content
+    locations = {loc.line_index: loc for loc in analysis["numeric_line_locations"]}
+    location = locations[sequence.line_index]
+    assert location.contextual_kind == "concatenated_fields"
+    assert "Não é linha digitável" in location.message
+    colors = set(Image.open(location.annotated_image_path).convert("RGB").get_flattened_data())
+    assert (0x1F, 0x5F, 0xBF) in colors and (255, 0, 0) not in colors
+    # A linha digitável impressa continua candidata, com retângulo vermelho.
+    payment = [line for line in analysis["printed_numeric_lines"]
+               if line.normalized_content == expected.printed_line]
+    assert payment and payment[0].contextual_kind == "payment_line_candidate"
+    payment_colors = set(Image.open(locations[payment[0].line_index].annotated_image_path)
+                         .convert("RGB").get_flattened_data())
+    assert (255, 0, 0) in payment_colors
+
+
+def test_k_pagina_de_investigacao_separa_campos_da_linha_digitavel(golden):
+    from fastapi.testclient import TestClient
+
+    import app.main as web
+
+    analysis = golden.analyses["maria"]
+    html = TestClient(web.app).get(f"/analyses/{analysis['id']}/investigations/financial").text
+    assert "Linha digitável e sequências candidatas" in html
+    assert "Campos cadastrais lidos em sequência (não são linha digitável)" in html
+    assert "investigation-location--identifier-fields" in html
+    # A sequência de identificadores não aparece na seção do código de barras.
+    [sequence] = _identifier_sequences(analysis)
+    section = html.split("Código de barras e linha digitável", 1)[1].split("Localização das sequências", 1)[0]
+    assert f"Sequência\n                                {sequence.line_index}" not in section
+    assert "Campos identificadores concatenados" not in section

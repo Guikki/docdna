@@ -2,7 +2,7 @@ from pathlib import Path
 from re import sub
 
 import pymupdf
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFont
 
 from app.config.settings import settings
 from app.domain.models.numeric_line_location import NumericLineLocation
@@ -12,6 +12,7 @@ from app.domain.models.printed_numeric_line import PrintedNumericLine
 
 class NumericLineVisualEvidenceBuilder:
 
+    CONCATENATED_COLOR = "#1F5FBF"
     BANK_LINE_LENGTH = 47
     COLLECTION_LINE_LENGTH = 48
     LINE_VERTICAL_TOLERANCE = 20
@@ -164,6 +165,8 @@ class NumericLineVisualEvidenceBuilder:
             box.confidence for box in matched_boxes
         ) / len(matched_boxes)
 
+        contextual_kind = getattr(line, "contextual_kind", None)
+        concatenated = contextual_kind == "concatenated_fields"
         source_image_path, annotated_image_path = self._render_annotated_page(
             pdf_path=pdf_path,
             page_number=page_number,
@@ -173,14 +176,22 @@ class NumericLineVisualEvidenceBuilder:
             width=width,
             height=height,
             output_dir=output_dir,
+            concatenated=concatenated,
         )
 
-        message = (
-            "Foi localizado visualmente um trecho interno compatível "
-            "com linha digitável dentro da sequência capturada pelo OCR."
-            if used_subsequence
-            else "A sequência numérica foi localizada visualmente na página do documento."
-        )
+        if concatenated:
+            message = (
+                "Campos cadastrais (débito automático, conta, fatura) lidos em sequência pelo OCR. "
+                "Não é linha digitável: não é validada como linha de pagamento nem comparada "
+                "com o código de barras."
+            )
+        else:
+            message = (
+                "Foi localizado visualmente um trecho interno compatível "
+                "com linha digitável dentro da sequência capturada pelo OCR."
+                if used_subsequence
+                else "A sequência numérica foi localizada visualmente na página do documento."
+            )
 
         return NumericLineLocation(
             line_index=line.line_index,
@@ -196,6 +207,7 @@ class NumericLineVisualEvidenceBuilder:
             annotated_image_path=str(annotated_image_path),
             located=True,
             message=message,
+            contextual_kind=contextual_kind,
         )
 
     def _build_candidate_targets(
@@ -464,6 +476,7 @@ class NumericLineVisualEvidenceBuilder:
             width: int,
             height: int,
             output_dir: Path,
+            concatenated: bool = False,
     ) -> tuple[Path, Path]:
         """
         Renderiza a página usando exatamente a mesma escala
@@ -534,6 +547,8 @@ class NumericLineVisualEvidenceBuilder:
             annotated_image.height,
         )
 
+        # Vermelho fica reservado à linha digitável; campos cadastrais lidos
+        # em sequência recebem azul e legenda, para não serem confundidos.
         draw.rectangle(
             (
                 x1,
@@ -541,9 +556,35 @@ class NumericLineVisualEvidenceBuilder:
                 x2,
                 y2,
             ),
-            outline="red",
+            outline=self.CONCATENATED_COLOR if concatenated else "red",
             width=6,
         )
+        if concatenated:
+            # Legenda numa faixa acrescentada ao pé da imagem: não cobre nada
+            # impresso (rótulos acima, linha digitável abaixo) e preserva as
+            # coordenadas do OCR, já que a faixa fica depois da última linha.
+            font, caption = self._caption_font()
+            # Quebra em linhas que caibam na largura da página.
+            lines, current = [], ""
+            for word in caption.split():
+                attempt = f"{current} {word}".strip()
+                if current and draw.textlength(attempt, font=font) > annotated_image.width - 32:
+                    lines.append(current)
+                    current = word
+                else:
+                    current = attempt
+            lines.append(current)
+            caption = "\n".join(lines)
+            text_box = draw.multiline_textbbox((0, 0), caption, font=font, spacing=6)
+            band = (text_box[3] - text_box[1]) + 24
+            framed = Image.new("RGB", (annotated_image.width, annotated_image.height + band), "white")
+            framed.paste(annotated_image, (0, 0))
+            band_draw = ImageDraw.Draw(framed)
+            band_draw.rectangle((0, annotated_image.height, framed.width, framed.height),
+                                fill=self.CONCATENATED_COLOR)
+            band_draw.multiline_text((16, annotated_image.height + 10), caption, fill="white", font=font,
+                                     spacing=6)
+            annotated_image = framed
 
         annotated_image.save(
             annotated_image_path
@@ -553,6 +594,20 @@ class NumericLineVisualEvidenceBuilder:
             source_image_path,
             annotated_image_path,
         )
+
+    @staticmethod
+    def _caption_font():
+        """Fonte com acentos para a legenda; sem ela, legenda sem acentos."""
+        caption = ("Retângulo azul: campos cadastrais (débito automático, conta, fatura) lidos em "
+                   "sequência. Não é linha digitável e não é comparado com o código de barras.")
+        for name in ("arial.ttf", "DejaVuSans.ttf", "LiberationSans-Regular.ttf"):
+            try:
+                return ImageFont.truetype(name, 22), caption
+            except OSError:
+                continue
+        return (ImageFont.load_default(size=22),
+                "Retangulo azul: campos cadastrais (debito automatico, conta, fatura) lidos em "
+                "sequencia. Nao e linha digitavel e nao e comparado com o codigo de barras.")
 
     def _normalize_digits(
         self,

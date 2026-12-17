@@ -109,13 +109,18 @@ class PrintedNumericLineReader:
         if observations is None:
             observations = DocumentIdentifierService().extract(ocr_text_boxes=ocr_text_boxes or [])
         native_boxes = DocumentIdentifierService._native_boxes(normalized_document)
+        # Rótulos podem vir do OCR ou do texto nativo (mesma escala, 2×); o
+        # texto nativo traz os rótulos exatos quando o PDF tem camada de texto.
+        label_boxes = [*(ocr_text_boxes or []), *native_boxes]
         return [self._classify_field_concatenation(
                     line, observations, native_boxes if line.source == "native_text" else ocr_text_boxes or [],
+                    label_boxes=label_boxes, native_label_ids={id(b) for b in native_boxes},
                 )
                 for line in detected_lines]
 
     @staticmethod
-    def _classify_field_concatenation(line: PrintedNumericLine, observations: list[dict], boxes):
+    def _classify_field_concatenation(line: PrintedNumericLine, observations: list[dict], boxes,
+                                      label_boxes=None, native_label_ids=frozenset()):
         # A quantidade de dígitos nunca decide a natureza da observação.
         tokens = [re.sub(r"\D", "", token) for token in line.raw_content.split()]
         tokens = [token for token in tokens if token]
@@ -181,9 +186,95 @@ class PrintedNumericLineReader:
                              "coordinate_system": units, "fields": matched,
                              "reason": "Sequência formada por células rotuladas distintas; "
                                        "observação preservada, sem tipificação como linha de pagamento."})
-        if len(supports) != 1:
+        format_signals = PrintedNumericLineReader._identifier_format_signals(line.raw_content)
+        if len(supports) == 1:
+            return replace(line, contextual_kind="concatenated_fields", contextual_metadata={
+                **supports[0], "signals": ["confirmed_identifiers"], "format_signals": format_signals})
+        # Sinal independente da confiança dos dígitos: a linha visual logo
+        # acima traz rótulos de identificadores (texto lido com segurança).
+        label_row = PrintedNumericLineReader._identifier_label_row(
+            locator, origin_page, origin, label_boxes if label_boxes is not None else boxes, native_label_ids)
+        if label_row is None:
             return line
-        return replace(line, contextual_kind="concatenated_fields", contextual_metadata=supports[0])
+        return replace(line, contextual_kind="concatenated_fields", contextual_metadata={
+            "page_number": origin_page, "source": label_row["source"], "coordinate_system": "ocr_pixels",
+            "fields": [], "label_row": label_row, "signals": ["identifier_labels_above"],
+            "format_signals": format_signals,
+            "reason": "Sequência impressa logo abaixo dos rótulos " + ", ".join(
+                f'"{label}"' for label in label_row["labels"]) + "; são campos cadastrais lidos em "
+                "sequência, sem tipificação como linha de pagamento.",
+        })
+
+    # Rótulos de cabeçalho dos campos cadastrais (os mesmos do serviço de
+    # identificadores, mais "Mês Referência", que fica na mesma faixa).
+    _LABEL_PATTERNS = {
+        **{kind: pattern for kind, pattern in DocumentIdentifierService._HEADER_LABELS.items()
+           if kind in {"account", "customer", "invoice", "automatic_debit"}},
+        "reference_month": re.compile(r"(?<!\w)m[eê]s\s+(?:de\s+)?refer[eê]ncia(?!\w)", re.I),
+    }
+    _LABEL_NAMES = {"automatic_debit": "Cód. Débito Automático", "account": "Nº da Conta",
+                    "customer": "Código do Cliente", "invoice": "Nº da Fatura",
+                    "reference_month": "Mês Referência"}
+
+    @staticmethod
+    def _identifier_label_row(locator, page: int, origin: tuple, boxes,
+                              native_ids=frozenset()) -> dict | None:
+        """Linha visual imediatamente acima da sequência com ≥ 2 rótulos de identificador."""
+        left, top, right, _ = origin
+        margin = max(20.0, (right - left) * .05)
+        above = [b for b in boxes
+                 if getattr(b, "page_number", None) == page and getattr(b, "text", None)
+                 and b.top + b.height <= top + 1 and b.left < right + margin and b.left + b.width > left - margin]
+        if not above:
+            return None
+        rows = locator._group_boxes_by_visual_line(above)
+        nearest = max(rows, key=lambda row: max(b.top + b.height for b in row))
+        bottom = max(b.top + b.height for b in nearest)
+        height = max(b.height for b in nearest)
+        # Rótulos ficam colados aos valores (6 a 12 px no lote real); a linha
+        # digitável fica bem mais abaixo da faixa de rótulos (38 a 69 px).
+        if top - bottom > 2 * max(height, 1):
+            return None
+        # A faixa acima precisa ser SÓ de rótulos. Se traz valores (blocos com
+        # ≥ 4 dígitos), a sequência está abaixo da faixa de identificadores,
+        # que é a posição da linha digitável verdadeira.
+        if any(sum(c.isdigit() for c in str(b.text)) >= 4 for b in nearest):
+            return None
+        # Só rótulos lidos com segurança (mesmo piso de 80 dos identificadores);
+        # rótulo de OCR incerto não autoriza tirar uma sequência da condição de candidata.
+        reliable = [b for b in nearest
+                    if isinstance(getattr(b, "confidence", None), (int, float)) and b.confidence >= 80]
+        text = " ".join(str(b.text) for b in sorted(reliable, key=lambda b: b.left))
+        kinds = [kind for kind, pattern in PrintedNumericLineReader._LABEL_PATTERNS.items() if pattern.search(text)]
+        if len({k for k in kinds if k != "reference_month"}) < 1 or len(kinds) < 2:
+            return None
+        bounds = (min(b.left for b in nearest), min(b.top for b in nearest),
+                  max(b.left + b.width for b in nearest), bottom)
+        return {"page_number": page, "kinds": kinds,
+                "labels": [PrintedNumericLineReader._LABEL_NAMES[k] for k in kinds],
+                "text": text, "bounds_ocr_pixels": tuple(round(float(v), 1) for v in bounds),
+                "source": "native_text" if reliable and all(id(b) in native_ids for b in reliable)
+                else "ocr" if not any(id(b) in native_ids for b in reliable) else "ocr+native_text"}
+
+    _DV_TOKEN = re.compile(r"^\d{6,}-\d$")
+    _DATE_TOKEN = re.compile(r"^\d{2}/\d{2,4}$")
+
+    @staticmethod
+    def _identifier_format_signals(raw_content: str) -> list[str]:
+        """Formatos de campo cadastral na sequência (corroboração; nunca decide sozinho).
+
+        Uma linha de arrecadação também pode ser impressa como 4 blocos
+        "11 dígitos-DV"; por isso o hífen só é registrado quando convive com
+        blocos sem DV separado, e mesmo assim não basta para excluir uma linha.
+        """
+        tokens = str(raw_content or "").split()
+        dv = [t for t in tokens if PrintedNumericLineReader._DV_TOKEN.match(t)]
+        signals = []
+        if dv and len(dv) < len(tokens):
+            signals.append("dv_separated_token_mixed_with_plain_blocks")
+        if any(PrintedNumericLineReader._DATE_TOKEN.match(t) for t in tokens):
+            signals.append("date_token")
+        return signals
 
     @staticmethod
     def _collection_candidates_from_boxes(boxes: list[OcrTextBox]):

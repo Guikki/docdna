@@ -181,3 +181,73 @@ def test_native_numeric_observation_uses_native_geometry_not_ocr_boxes():
     assert line.source == "native_text"
     assert line.contextual_kind == "concatenated_fields"
     assert line.contextual_metadata["coordinate_system"] == "pdf_points"
+
+
+# ---- Rótulos acima como sinal independente da confiança dos dígitos --------
+_IDS_VALUES = ("38175092647-8", "00006184673258", "00006184273586", "07/2026")
+_IDS_LABELS = ("Cód. Débito Automático", "Nº da Conta", "Nº da Fatura", "Mês Referência")
+_LINE = ("835271604927", "490638172754", "217954806473", "963407251884")
+
+
+def _ids_layout(*, label_y=1452, values_y=1469, line_y=1523, label_confidence=95):
+    boxes = [_box(label, 100 + i * 160, label_y) for i, label in enumerate(_IDS_LABELS)]
+    for box in boxes:
+        box.height, box.confidence = 9, label_confidence
+    boxes += [_box(value, 100 + i * 160, values_y) for i, value in enumerate(_IDS_VALUES)]
+    boxes += [_box(block, 100 + i * 160, line_y) for i, block in enumerate(_LINE)]
+    return boxes
+
+
+def _read_without_identifiers(boxes, text):
+    # Identificadores ilegíveis: nenhuma observação confirmada para cruzar.
+    return PrintedNumericLineReader().read(NS(content=""), NS(content=text), ocr_text_boxes=boxes,
+                                           identifier_observations=[])
+
+
+def _by_digits(lines):
+    return {line.normalized_content: line for line in lines}
+
+
+def test_rotulos_acima_classificam_mesmo_com_identificadores_ilegiveis():
+    text = " ".join(_IDS_VALUES) + "\n" + " ".join(_LINE)
+    lines = _by_digits(_read_without_identifiers(_ids_layout(), text))
+    ids_line = next(line for digits, line in lines.items() if digits.startswith("38175092647"))
+    assert ids_line.contextual_kind == "concatenated_fields"
+    meta = ids_line.contextual_metadata
+    assert meta["signals"] == ["identifier_labels_above"] and meta["fields"] == []
+    assert {"Nº da Conta", "Nº da Fatura"} <= set(meta["label_row"]["labels"])
+    assert meta["label_row"]["bounds_ocr_pixels"][1] == 1452
+    assert "dv_separated_token_mixed_with_plain_blocks" in meta["format_signals"]
+    assert "Nº da Conta" in meta["reason"]
+
+
+def test_linha_digitavel_abaixo_da_faixa_de_identificadores_continua_candidata():
+    text = " ".join(_IDS_VALUES) + "\n" + " ".join(_LINE)
+    lines = _by_digits(_read_without_identifiers(_ids_layout(), text))
+    payment = lines["".join(_LINE)]
+    assert payment.contextual_kind != "concatenated_fields"
+
+
+def test_linha_digitavel_com_faixa_de_valores_ilegivel_nao_herda_rotulos_distantes():
+    # Sem a faixa de valores no OCR, os rótulos ficam 62 px acima da linha digitável.
+    boxes = [b for b in _ids_layout() if b.text not in _IDS_VALUES]
+    [line] = _read_without_identifiers(boxes, " ".join(_LINE))
+    assert line.contextual_kind != "concatenated_fields"
+
+
+def test_rotulos_com_confianca_baixa_nao_classificam():
+    text = " ".join(_IDS_VALUES)
+    lines = _read_without_identifiers(_ids_layout(label_confidence=60), text)
+    assert all(line.contextual_kind != "concatenated_fields" for line in lines)
+
+
+def test_formato_de_campo_cadastral_e_so_corroboracao():
+    signals = PrintedNumericLineReader._identifier_format_signals
+    assert signals("38175092647-8 00006184673258 00006184273586 07/2026") == [
+        "dv_separated_token_mixed_with_plain_blocks", "date_token"]
+    # Arrecadação impressa em 4 blocos "11 dígitos-DV" não gera sinal.
+    assert signals("84680000006-5 09690048100-1 01129437860-6 92506903643-0") == []
+    # Sozinho, sem rótulos nem identificadores, o formato não reclassifica.
+    boxes = [_box(value, 100 + i * 160, 1469) for i, value in enumerate(_IDS_VALUES)]
+    lines = _read_without_identifiers(boxes, " ".join(_IDS_VALUES))
+    assert all(line.contextual_kind != "concatenated_fields" for line in lines)
